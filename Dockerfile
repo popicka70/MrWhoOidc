@@ -43,8 +43,9 @@ FROM mcr.microsoft.com/dotnet/aspnet:10.0-noble AS final
 LABEL org.opencontainers.image.title="MrWhoOidc" \
       org.opencontainers.image.description="OpenID Connect Provider with multi-tenancy and IdP chaining support" \
       org.opencontainers.image.vendor="MrWhoOidc Project" \
+      org.opencontainers.image.authors="Pavel Opicka" \
       org.opencontainers.image.source="https://github.com/popicka70/MrWhoOidc" \
-    org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.documentation="https://github.com/popicka70/MrWhoOidc/blob/main/README.md"
 
 # Create non-root user for security
@@ -60,6 +61,7 @@ RUN apt-get update \
 
 # Copy published application from build stage
 COPY --from=build /app/publish .
+COPY LICENSE NOTICE ./
 
 # Expose HTTPS port (HTTP port 8080 is exposed by base image)
 EXPOSE 8443

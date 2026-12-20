@@ -28,7 +28,6 @@
 # the licensing private key, bootstrap token, or dev PFX into an image layer.
 **/secrets
 **/certs
-LICENSE
 README.md
 !**/.gitignore
 !.git/HEAD

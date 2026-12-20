@@ -39,7 +39,7 @@
                 </div>
             </div>
             <hr class="border-secondary mt-4 mb-3">
-            <p class="text-center text-secondary small mb-0">&copy; 2026 MrWhoOidc. Source code available under <a href="open-source.html">Apache 2.0</a>; trademarks and brand assets reserved.</p>
+            <p class="text-center text-secondary small mb-0">&copy; 2025&ndash;2026 Pavel Opicka &middot; MrWhoOidc. Source code available under <a href="open-source.html">Apache 2.0</a> (attribution required via NOTICE); trademarks and brand assets reserved.</p>
         </div>`;
 
     document.querySelectorAll("footer[data-site-footer]").forEach((footer) => {

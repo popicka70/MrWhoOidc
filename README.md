@@ -8,7 +8,7 @@ An OpenID Connect (OIDC) and OAuth 2.0 provider built on .NET 10, with PostgreSQ
 
 For OpenID Foundation conformance test reruns, see the [runbook](tools/certification/README.md) and [readiness assessment](docs/oidc-openid-certification-readiness.md). Test reports do not by themselves establish OpenID certification.
 
-Source code in this repository is licensed under Apache 2.0. Use of the `MrWhoOidc` name, logos, and other brand assets is governed separately by [TRADEMARK_POLICY.md](TRADEMARK_POLICY.md).
+Source code in this repository is licensed under [Apache 2.0](LICENSE) with attribution notices in [NOTICE](NOTICE). Crediting **Pavel Opicka / MrWhoOidc** (for example, "Based on MrWhoOidc" or "Powered by MrWhoOidc") is required on redistributions and encouraged on deployments; see [TRADEMARK_POLICY.md](TRADEMARK_POLICY.md) for attribution and brand guidelines.
 
 ## Getting Started
 
@@ -247,3 +247,13 @@ docker pull ghcr.io/popicka70/mrwhooidc:latest
 ```
 
 For production, choose an available release tag or digest from the registry rather than relying on the moving `latest` tag. Image size and startup time depend on the selected build and deployment environment.
+
+## License & Attribution
+
+Copyright 2025-2026 Pavel Opicka — MrWhoOidc (`https://github.com/popicka70/MrWhoOidc`).
+
+Licensed under the [Apache License, Version 2.0](LICENSE).
+
+Redistributions and derivative works must retain the [NOTICE](NOTICE) attribution file (or reproduce its attribution notices in documentation or third-party notices displays) under Apache 2.0 Section 4(d).
+
+Crediting `"Based on MrWhoOidc"` or `"Powered by MrWhoOidc"` is allowed and encouraged; see [TRADEMARK_POLICY.md](TRADEMARK_POLICY.md) for rules against implying official endorsement.

@@ -13,12 +13,18 @@
     <AssemblyName>mrwho-cli</AssemblyName>
     <PackageId>MrWhoOidc.Cli</PackageId>
     <Version>1.1.0</Version>
-    <Authors>MrWhoOidc Project</Authors>
+    <Authors>Pavel Opicka (MrWhoOidc)</Authors>
+    <Copyright>Copyright 2025-2026 Pavel Opicka</Copyright>
     <Description>CLI tool for managing MrWhoOidc OIDC server with MCP (Model Context Protocol) support for LLM integration</Description>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
     <RepositoryUrl>https://github.com/MrWhoProjects/MrWhoOidc</RepositoryUrl>
     <PackageTags>oidc;cli;mcp;admin;openid-connect;identity</PackageTags>
   </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="..\LICENSE" Pack="true" PackagePath="" />
+    <None Include="..\NOTICE" Pack="true" PackagePath="" />
+  </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="System.CommandLine" />

@@ -449,7 +449,7 @@ This project follows the MrWhoOidc architecture conventions:
 
 ## License
 
-Apache 2.0 — see the repository [LICENSE](../LICENSE)
+Apache 2.0 — see the repository [LICENSE](../LICENSE) and [NOTICE](../NOTICE) (Copyright 2025-2026 Pavel Opicka).
 
 ## Support
 
