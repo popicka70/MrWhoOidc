@@ -22,6 +22,11 @@ Core architectural rules (enforced by repo)
 - Target .NET 10 across all projects.
 - PostgreSQL via Aspire; never hardcode connection strings. Use named connection "authdb".
 
+Git & PR workflow
+- Always work on a dedicated topic branch (`feat/*`, `fix/*`, `chore/*`, `docs/*`); never commit or push directly to `master`.
+- Push the topic branch and open a pull request targeting `master` (`gh pr create --base master`).
+- Merge changes via pull request (`gh pr merge --merge --delete-branch`). Pull request / branch-protection rules may be overridden with `--admin` when merging.
+
 Key endpoints and flows
 - Discovery and JWKS: implemented in MrWhoOidc.WebAuth (see `Handlers/DiscoveryHandler.cs`, `/jwks`).
 - Authorization/OpenID flows: authorize/token/userinfo/logout implemented via minimal APIs + Razor Pages.
