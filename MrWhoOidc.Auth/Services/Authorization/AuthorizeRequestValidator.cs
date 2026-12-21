@@ -225,8 +225,14 @@ public sealed class AuthorizeRequestValidator(
                     "response_mode=query is not allowed for implicit response types; use fragment or form_post");
             }
 
-            if (string.IsNullOrEmpty(responseMode) || string.Equals(responseMode, OidcConstants.ResponseModes.FragmentJwt, StringComparison.Ordinal)
+            if (string.Equals(responseMode, OidcConstants.ResponseModes.FragmentJwt, StringComparison.Ordinal)
                 || string.Equals(responseMode, OidcConstants.ResponseModes.FormPostJwt, StringComparison.Ordinal))
+            {
+                return ClientError(OAuthConstants.ErrorCodes.UnsupportedResponseMode,
+                    $"response_mode '{responseMode}' is not supported for implicit response types");
+            }
+
+            if (string.IsNullOrEmpty(responseMode))
             {
                 responseMode = OidcConstants.ResponseModes.Fragment;
             }

@@ -259,6 +259,42 @@ public sealed class ClientConfigurationHandler(
             return Results.Json(new { error = "invalid_client_metadata", error_description = mtlsThumbprintsError }, statusCode: 400);
         if (request.DefaultMaxAge.HasValue && request.DefaultMaxAge.Value < 0)
             return Results.Json(new { error = "invalid_client_metadata", error_description = "default_max_age must be a non-negative integer" }, statusCode: 400);
+        if (!string.IsNullOrEmpty(request.IdTokenSignedResponseAlg) || !string.IsNullOrEmpty(request.UserinfoSignedResponseAlg))
+        {
+            var activeSigningAlg = await db.SigningKeys
+                .AsNoTracking()
+                .Where(k => k.TenantId == client.TenantId && k.Use == "sig" && k.RetiredAt == null)
+                .OrderByDescending(k => k.CreatedAt)
+                .ThenByDescending(k => k.Id)
+                .Select(k => k.Alg)
+                .FirstOrDefaultAsync(http.RequestAborted)
+                .ConfigureAwait(false);
+
+            if (string.IsNullOrEmpty(activeSigningAlg))
+            {
+                logger.LogError("PUT /register/{ClientId} no active signing key for tenant {TenantId}", clientId, client.TenantId);
+                return Results.Json(
+                    new { error = "server_error", error_description = "Server configuration error" },
+                    statusCode: 500);
+            }
+
+            if (!string.IsNullOrEmpty(request.IdTokenSignedResponseAlg))
+            {
+                if (string.Equals(request.IdTokenSignedResponseAlg, "none", StringComparison.OrdinalIgnoreCase))
+                    return Results.Json(new { error = "invalid_client_metadata", error_description = "id_token_signed_response_alg 'none' is not supported" }, statusCode: 400);
+                if (!string.Equals(request.IdTokenSignedResponseAlg, activeSigningAlg, StringComparison.Ordinal))
+                    return Results.Json(new { error = "invalid_client_metadata", error_description = $"id_token_signed_response_alg must match tenant active signing algorithm: {activeSigningAlg}" }, statusCode: 400);
+            }
+
+            if (!string.IsNullOrEmpty(request.UserinfoSignedResponseAlg))
+            {
+                if (string.Equals(request.UserinfoSignedResponseAlg, "none", StringComparison.OrdinalIgnoreCase))
+                    return Results.Json(new { error = "invalid_client_metadata", error_description = "userinfo_signed_response_alg 'none' is not supported" }, statusCode: 400);
+                if (!string.Equals(request.UserinfoSignedResponseAlg, activeSigningAlg, StringComparison.Ordinal))
+                    return Results.Json(new { error = "invalid_client_metadata", error_description = $"userinfo_signed_response_alg must match tenant active signing algorithm: {activeSigningAlg}" }, statusCode: 400);
+            }
+        }
+
         var encryptionError =
             DynamicClientMetadataValidator.ValidateEncryption("id_token", request.IdTokenEncryptedResponseAlg, request.IdTokenEncryptedResponseEnc)
             ?? DynamicClientMetadataValidator.ValidateEncryption("userinfo", request.UserinfoEncryptedResponseAlg, request.UserinfoEncryptedResponseEnc);

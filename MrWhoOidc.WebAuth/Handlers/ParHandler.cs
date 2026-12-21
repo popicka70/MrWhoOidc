@@ -97,8 +97,14 @@ public sealed class ParHandler(OidcOptions options, IClientStore clients, IClien
                 return ErrorResults.InvalidRequest("client_id mismatch between auth and request object", correlationId: corr);
             }
             req = validation.Request!;
+            // RFC 9101 §6.3: unsigned outer form state must not override or inject state when a signed request object is present.
             var stateOverride = form["state"].ToString();
-            if (!string.IsNullOrEmpty(stateOverride)) req = req with { state = stateOverride };
+            if (!string.IsNullOrEmpty(stateOverride) && !string.Equals(stateOverride, req.state, StringComparison.Ordinal))
+            {
+                metrics.ParFailures.Add(1);
+                logger.LogWarning("/par 400: state conflict between form and request object corr={Corr} client={Client}", corr, BucketizeClientId(clientId));
+                return ErrorResults.InvalidRequest("state parameter conflicts with request object", correlationId: corr);
+            }
         }
         else
         {

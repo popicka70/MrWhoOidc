@@ -88,8 +88,12 @@ public class QrConfirmModel : PageModel
         ClientName = client.ClientName ?? client.ClientId;
         Timestamp = session.CreatedAt.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture) + " UTC";
         RequestedAgo = DescribeAge(DateTimeOffset.UtcNow - session.CreatedAt);
-        InitiatorIp = session.InitiatorIpAddress;
-        InitiatorDevice = string.IsNullOrEmpty(session.InitiatorUserAgent) ? null : QrInitiatorBinding.SummarizeUserAgent(session.InitiatorUserAgent);
+        // OIDC-18: only expose initiator IP/device metadata to authenticated users.
+        if (User.Identity?.IsAuthenticated == true)
+        {
+            InitiatorIp = session.InitiatorIpAddress;
+            InitiatorDevice = string.IsNullOrEmpty(session.InitiatorUserAgent) ? null : QrInitiatorBinding.SummarizeUserAgent(session.InitiatorUserAgent);
+        }
 
         return Page();
     }

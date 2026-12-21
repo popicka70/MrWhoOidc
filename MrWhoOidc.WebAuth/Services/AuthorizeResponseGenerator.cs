@@ -392,7 +392,7 @@ public sealed class AuthorizeResponseGenerator(IJarmService jarm, IDataProtectio
                 new CookieOptions
                 {
                     Path = "/",
-                    HttpOnly = false, // JS in check_session_iframe must read this value
+                    HttpOnly = true, // CheckSessionHandler relays to CheckSessionStateHandler server-side; JS never reads this cookie
                     Secure = true,
                     SameSite = SameSiteMode.None,
                     IsEssential = true

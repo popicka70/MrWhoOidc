@@ -5,6 +5,8 @@ using MrWhoOidc.Auth.Options;
 using MrWhoOidc.Auth.Persistence;
 using MrWhoOidc.Auth.Protocols;
 using MrWhoOidc.Auth.Services;
+using MrWhoOidc.Auth.Services.SubjectIdentifiers;
+using MrWhoOidc.Auth.Utils;
 using MrWhoOidc.WebAuth.Extensions;
 using System.Diagnostics;
 using System.IdentityModel.Tokens.Jwt;
@@ -174,8 +176,8 @@ public sealed class CibaAuthenticationHandler : ICibaAuthenticationHandler
         }
         else if (!string.IsNullOrWhiteSpace(idTokenHint))
         {
-            // id_token_hint must be a valid OP-issued ID token and include a subject.
-            var subject = await ExtractSubjectFromIdTokenAsync(idTokenHint, issuer, http.RequestAborted);
+            // id_token_hint must be a valid OP-issued ID token bound to the calling client and include a subject.
+            var subject = await ExtractSubjectFromIdTokenAsync(idTokenHint, client.ClientId, issuer, http.RequestAborted);
             if (subject == null)
             {
                 return CibaError(OAuthConstants.ErrorCodes.InvalidRequest, "Invalid id_token_hint", corr);
@@ -186,7 +188,7 @@ public sealed class CibaAuthenticationHandler : ICibaAuthenticationHandler
 
         // Resolve the hint to a concrete, active user now (CIBA Core §7.3, §13 unknown_user_id). The stored
         // identifier is that user's id, so only that user can approve the request.
-        var targetUserId = await ResolveHintedUserAsync(userIdentifierHint!, tenantId, http.RequestAborted);
+        var targetUserId = await ResolveHintedUserAsync(userIdentifierHint!, tenantId, client, http.RequestAborted);
         if (targetUserId is null)
         {
             _logger.LogWarning("[CIBA] Hint did not identify an active user corr={Corr} client={ClientId} hint={HintType}", corr, clientId, hintType);
@@ -273,20 +275,22 @@ public sealed class CibaAuthenticationHandler : ICibaAuthenticationHandler
         }
         var expiresAt = DateTimeOffset.UtcNow.AddSeconds(expiresInSeconds);
 
-        // Generate auth_req_id
+        // Generate auth_req_id (only its SHA-256 hash is persisted at rest — OIDC-8).
         var authReqId = GenerateAuthReqId();
+        var authReqIdHash = CryptoHelper.ComputeSha256Hex(authReqId);
 
         // Store CIBA request
         var entry = new CibaAuthenticationRequest
         {
             TenantId = tenantId,
-            AuthReqId = authReqId,
+            AuthReqId = authReqIdHash,
             ClientId = clientId,
             UserIdentifierHint = userIdentifierHint,
             HintType = hintType,
             ScopesJson = System.Text.Json.JsonSerializer.Serialize(requestedScopes),
             BindingMessage = string.IsNullOrEmpty(bindingMessage) ? null : bindingMessage,
-            UserCode = string.IsNullOrEmpty(userCode) ? null : userCode,
+            // OIDC-8: never persist user_code in plaintext (MaxLength(20) cannot hold ciphertext/hash, and column is unused on read).
+            UserCode = null,
             AcrValues = string.IsNullOrEmpty(acrValues) ? null : acrValues,
             ClientNotificationToken = string.IsNullOrEmpty(clientNotificationToken) ? null : clientNotificationToken,
             Resource = target,
@@ -300,18 +304,47 @@ public sealed class CibaAuthenticationHandler : ICibaAuthenticationHandler
         _db.CibaAuthenticationRequests.Add(entry);
         await _db.SaveChangesAsync(http.RequestAborted);
 
-        _logger.LogInformation("[CIBA] Backchannel authentication initiated corr={Corr} client={ClientId} authReqId={AuthReqId} hint={HintType}",
-            corr, clientId, authReqId, hintType);
+        var authReqIdBucket = Bucketization.Bucket(authReqId);
+        _logger.LogInformation("[CIBA] Backchannel authentication initiated corr={Corr} client={ClientId} authReqIdHash={AuthReqIdHash} hint={HintType}",
+            corr, clientId, authReqIdBucket, hintType);
+
+        // Pass a detached copy carrying the raw auth_req_id solely for outbound notification/URL construction
+        // without mutating the tracked entity (which keeps only the SHA-256 hash).
+        var notificationEntry = new CibaAuthenticationRequest
+        {
+            Id = entry.Id,
+            TenantId = entry.TenantId,
+            AuthReqId = authReqId,
+            ClientId = entry.ClientId,
+            UserIdentifierHint = entry.UserIdentifierHint,
+            HintType = entry.HintType,
+            ScopesJson = entry.ScopesJson,
+            BindingMessage = entry.BindingMessage,
+            UserCode = null,
+            AcrValues = entry.AcrValues,
+            ClientNotificationToken = entry.ClientNotificationToken,
+            Resource = entry.Resource,
+            Status = entry.Status,
+            UserId = entry.UserId,
+            CreatedAt = entry.CreatedAt,
+            ExpiresAt = entry.ExpiresAt,
+            IntervalSeconds = entry.IntervalSeconds,
+            LastPolledAt = entry.LastPolledAt,
+            PingNotificationSent = entry.PingNotificationSent,
+            ClientIpAddress = entry.ClientIpAddress,
+            SessionId = entry.SessionId,
+            RequestedExpiresIn = entry.RequestedExpiresIn
+        };
 
         // Trigger notification to user (implementation-specific)
         // This could be push notification, SMS, email, etc.
         try
         {
-            await _notificationService.NotifyUserAsync(entry, http.RequestAborted);
+            await _notificationService.NotifyUserAsync(notificationEntry, http.RequestAborted);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "[CIBA] Failed to send user notification corr={Corr} authReqId={AuthReqId}", corr, authReqId);
+            _logger.LogError(ex, "[CIBA] Failed to send user notification corr={Corr} authReqIdHash={AuthReqIdHash}", corr, authReqIdBucket);
             // Don't fail the request - the user can still be notified through other means
         }
 
@@ -330,21 +363,37 @@ public sealed class CibaAuthenticationHandler : ICibaAuthenticationHandler
     }
 
     /// <summary>
-    /// Maps a hint (user id, pairwise subject, email or username) to an active user in this tenant.
+    /// Maps a hint (user id, pairwise subject scoped to the client's sector, email or username) to an active user in this tenant.
     /// </summary>
-    private async Task<Guid?> ResolveHintedUserAsync(string hint, Guid tenantId, CancellationToken ct)
+    private async Task<Guid?> ResolveHintedUserAsync(string hint, Guid tenantId, Client client, CancellationToken ct)
     {
         Guid? candidate = null;
         if (Guid.TryParse(hint, out var asId))
         {
             candidate = asId;
         }
-        else
+        else if (string.Equals(client.SubjectType, "pairwise", StringComparison.OrdinalIgnoreCase))
         {
-            candidate = await _db.PairwiseSubjectIdentifiers.AsNoTracking()
-                .Where(p => p.Subject == hint && p.TenantId == tenantId)
-                .Select(p => (Guid?)p.UserId)
-                .FirstOrDefaultAsync(ct);
+            // OIDC-13: only resolve pairwise subjects for pairwise clients, strictly scoped to that client's sector.
+            string? sectorIdentifier = null;
+            try
+            {
+                sectorIdentifier = await new SectorIdentifierResolver(_httpClientFactory!)
+                    .ResolveSectorIdentifierAsync(client, ct)
+                    .ConfigureAwait(false);
+            }
+            catch (InvalidOperationException)
+            {
+                sectorIdentifier = null;
+            }
+
+            if (!string.IsNullOrWhiteSpace(sectorIdentifier))
+            {
+                candidate = await _db.PairwiseSubjectIdentifiers.AsNoTracking()
+                    .Where(p => p.Subject == hint && p.TenantId == tenantId && p.SectorIdentifier == sectorIdentifier)
+                    .Select(p => (Guid?)p.UserId)
+                    .FirstOrDefaultAsync(ct);
+            }
         }
 
         var normalized = EmailNormalizer.NormalizeForLookup(hint);
@@ -488,9 +537,9 @@ public sealed class CibaAuthenticationHandler : ICibaAuthenticationHandler
         }
     }
 
-    private async Task<string?> ExtractSubjectFromIdTokenAsync(string idToken, string issuer, CancellationToken ct)
+    private async Task<string?> ExtractSubjectFromIdTokenAsync(string idToken, string callerClientId, string issuer, CancellationToken ct)
     {
-        // id_token_hint used only to extract subject; client binding validated separately in the CIBA flow.
+        // id_token_hint is validated against the OP issuer first; caller client binding (azp / aud) is enforced below.
         var (ok, principal, _) = await _tokenValidator.ValidateAsync(idToken, issuer, ct, skipAudienceValidation: true).ConfigureAwait(false);
         if (!ok || principal == null)
         {
@@ -500,6 +549,41 @@ public sealed class CibaAuthenticationHandler : ICibaAuthenticationHandler
         // Only an ID token is a valid hint; an access or logout token for the same subject is not.
         if (!IdTokenHintPolicy.IsIdTokenHint(idToken, principal))
         {
+            return null;
+        }
+
+        // OIDC-13: bind id_token_hint to the calling client (azp if present, otherwise aud must contain callerClientId).
+        var azp = principal.FindFirstValue("azp");
+        var audiences = principal.FindAll("aud")
+            .Select(c => c.Value)
+            .Where(v => !string.IsNullOrWhiteSpace(v))
+            .ToArray();
+
+        if (string.IsNullOrWhiteSpace(azp) && audiences.Length == 0)
+        {
+            try
+            {
+                var jwt = new JwtSecurityTokenHandler { MapInboundClaims = false }.ReadJwtToken(idToken);
+                azp = jwt.Claims.FirstOrDefault(c => c.Type == "azp")?.Value;
+                audiences = jwt.Audiences?.Where(a => !string.IsNullOrWhiteSpace(a)).ToArray() ?? Array.Empty<string>();
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(azp))
+        {
+            if (!string.Equals(azp, callerClientId, StringComparison.Ordinal))
+            {
+                _logger.LogWarning("[CIBA] id_token_hint rejected: azp does not match calling client {ClientHash}", Bucketization.Bucket(callerClientId));
+                return null;
+            }
+        }
+        else if (!audiences.Contains(callerClientId, StringComparer.Ordinal))
+        {
+            _logger.LogWarning("[CIBA] id_token_hint rejected: aud does not contain calling client {ClientHash}", Bucketization.Bucket(callerClientId));
             return null;
         }
 

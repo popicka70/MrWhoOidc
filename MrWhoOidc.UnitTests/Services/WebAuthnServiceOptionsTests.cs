@@ -105,18 +105,29 @@ public class WebAuthnServiceOptionsTests
     }
 
     [TestMethod]
-    public void ValidateAaguidPolicy_ReturnsError_WhenValidationRequiredAndMissingAaguid()
+    public void ValidateAaguidPolicy_ReturnsNull_ByDefaultWhenDisabledAndAllowlistEmpty()
     {
         var error = WebAuthnService.ValidateAaguidPolicy(
             credentialAaguidBase64: null,
-            validateAaguid: true,
+            validateAaguid: false,
             allowedAaguids: Array.Empty<string>());
 
-        Assert.AreEqual("Authenticator AAGUID is required by WebAuthn policy", error);
+        Assert.IsNull(error);
     }
 
     [TestMethod]
-    public void ValidateAaguidPolicy_AcceptsAllowlistedAaguid()
+    public void ValidateAaguidPolicy_FailsClosed_WhenValidationRequired()
+    {
+        var error = WebAuthnService.ValidateAaguidPolicy(
+            credentialAaguidBase64: Convert.ToBase64String(Guid.NewGuid().ToByteArray()),
+            validateAaguid: true,
+            allowedAaguids: Array.Empty<string>());
+
+        Assert.AreEqual(WebAuthnService.UnsupportedAaguidPolicyError, error);
+    }
+
+    [TestMethod]
+    public void ValidateAaguidPolicy_FailsClosed_WhenAllowlistConfigured()
     {
         var guid = Guid.NewGuid();
         var credentialAaguid = Convert.ToBase64String(guid.ToByteArray());
@@ -127,21 +138,7 @@ public class WebAuthnServiceOptionsTests
             validateAaguid: false,
             allowedAaguids: allowlist);
 
-        Assert.IsNull(error);
-    }
-
-    [TestMethod]
-    public void ValidateAaguidPolicy_RejectsNonAllowlistedAaguid()
-    {
-        var credentialAaguid = Convert.ToBase64String(Guid.NewGuid().ToByteArray());
-        var allowlist = new[] { Guid.NewGuid().ToString("D") };
-
-        var error = WebAuthnService.ValidateAaguidPolicy(
-            credentialAaguidBase64: credentialAaguid,
-            validateAaguid: false,
-            allowedAaguids: allowlist);
-
-        Assert.AreEqual("Authenticator is not permitted by AAGUID policy", error);
+        Assert.AreEqual(WebAuthnService.UnsupportedAaguidPolicyError, error);
     }
 
     private static AuthDbContext CreateDbContext()

@@ -223,37 +223,118 @@ public sealed class QrLoginService : IQrLoginService
     public async Task<bool> UpdateStatusAsync(string sessionToken, QrSessionStatus newStatus,
         Guid? userId = null, string? authCode = null)
     {
-        var session = await GetSessionAsync(sessionToken);
-        if (session is null || session.ExpiresAt < DateTimeOffset.UtcNow)
-        {
-            return false;
-        }
+        var tenantId = _tenantAccessor.CurrentTenant?.TenantId ?? throw new InvalidOperationException("Tenant context required");
+        var hash = CryptoHelper.ComputeSha256Hex(sessionToken);
+        var now = DateTimeOffset.UtcNow;
 
-        session.Status = newStatus;
-
-        if (userId.HasValue)
-        {
-            session.UserId = userId.Value;
-        }
-
+        // M-Plain: the authorization code is a live credential (it is exchanged for tokens), so it must not
+        // sit in the database in plaintext. Protect it reversibly before persisting.
+        string? protectedAuthCode = null;
         if (!string.IsNullOrEmpty(authCode))
         {
-            // M-Plain: the authorization code is a live credential (it is exchanged for tokens), so it must not
-            // sit in the database in plaintext. It has to be handed back to the browser, so it is protected
-            // reversibly instead of hashed. Protecting an already protected value is a no-op, so re-storing
-            // the same code (the consumed transition) does not double-protect it.
-            session.AuthorizationCode = _secretProtector is null
+            protectedAuthCode = _secretProtector is null
                 ? authCode
                 : _secretProtector.ProtectProviderSecret(authCode);
         }
 
-        if (newStatus == QrSessionStatus.Authenticated)
+        if (_db.Database.IsInMemory())
         {
-            session.AuthenticatedAt = DateTimeOffset.UtcNow;
+            var session = await GetSessionAsync(sessionToken);
+            if (session is null || !CanTransition(session.Status, session.ExpiresAt, newStatus, now))
+            {
+                return false;
+            }
+
+            session.Status = newStatus;
+            if (userId.HasValue)
+            {
+                session.UserId = userId.Value;
+            }
+            if (!string.IsNullOrEmpty(protectedAuthCode))
+            {
+                session.AuthorizationCode = protectedAuthCode;
+            }
+            if (newStatus == QrSessionStatus.Authenticated)
+            {
+                session.AuthenticatedAt = now;
+            }
+
+            await _db.SaveChangesAsync();
+            return true;
         }
 
-        await _db.SaveChangesAsync();
-        return true;
+        var isSqlite = string.Equals(_db.Database.ProviderName, "Microsoft.EntityFrameworkCore.Sqlite", StringComparison.Ordinal);
+        var snapshot = await _db.QrLoginSessions.AsNoTracking()
+            .Where(s => s.TenantId == tenantId &&
+                        (s.SessionTokenHash == hash || (s.SessionToken != null && s.SessionToken == sessionToken)))
+            .Select(s => new { s.Id, s.Status, s.ExpiresAt })
+            .FirstOrDefaultAsync();
+        if (snapshot is null || !CanTransition(snapshot.Status, snapshot.ExpiresAt, newStatus, now))
+        {
+            return false;
+        }
+
+        var query = _db.QrLoginSessions.Where(s => s.Id == snapshot.Id);
+        if (!isSqlite && newStatus != QrSessionStatus.Expired)
+        {
+            query = query.Where(s => s.ExpiresAt >= now);
+        }
+
+        query = newStatus switch
+        {
+            QrSessionStatus.Authenticated => query.Where(s =>
+                s.Status == QrSessionStatus.Pending || s.Status == QrSessionStatus.Scanned),
+            QrSessionStatus.Consumed => query.Where(s => s.Status == QrSessionStatus.Authenticated),
+            QrSessionStatus.Cancelled => query.Where(s =>
+                s.Status != QrSessionStatus.Consumed &&
+                s.Status != QrSessionStatus.Cancelled &&
+                s.Status != QrSessionStatus.Expired),
+            QrSessionStatus.Expired => query.Where(s =>
+                s.Status != QrSessionStatus.Consumed && s.Status != QrSessionStatus.Expired),
+            _ => query
+        };
+
+        var hasUserId = userId.HasValue;
+        var userIdValue = userId ?? Guid.Empty;
+        var hasAuthCode = protectedAuthCode is not null;
+        var authCodeValue = protectedAuthCode ?? string.Empty;
+        var setAuthenticatedAt = newStatus == QrSessionStatus.Authenticated;
+
+        var updated = await query.ExecuteUpdateAsync(setters =>
+        {
+            setters.SetProperty(s => s.Status, newStatus);
+            if (hasUserId)
+            {
+                setters.SetProperty(s => s.UserId, (Guid?)userIdValue);
+            }
+            if (hasAuthCode)
+            {
+                setters.SetProperty(s => s.AuthorizationCode, authCodeValue);
+            }
+            if (setAuthenticatedAt)
+            {
+                setters.SetProperty(s => s.AuthenticatedAt, (DateTimeOffset?)now);
+            }
+        });
+
+        return updated > 0;
+    }
+
+    private static bool CanTransition(QrSessionStatus current, DateTimeOffset expiresAt, QrSessionStatus next, DateTimeOffset now)
+    {
+        if (next != QrSessionStatus.Expired && expiresAt < now)
+        {
+            return false;
+        }
+
+        return next switch
+        {
+            QrSessionStatus.Authenticated => current is QrSessionStatus.Pending or QrSessionStatus.Scanned,
+            QrSessionStatus.Consumed => current == QrSessionStatus.Authenticated,
+            QrSessionStatus.Cancelled => current is not (QrSessionStatus.Consumed or QrSessionStatus.Cancelled or QrSessionStatus.Expired),
+            QrSessionStatus.Expired => current is not (QrSessionStatus.Consumed or QrSessionStatus.Expired),
+            _ => true
+        };
     }
 
     /// <summary>
@@ -275,35 +356,85 @@ public sealed class QrLoginService : IQrLoginService
 
     public async Task<bool> MarkScannedAsync(string sessionToken, string? mobileIp, string? mobileUserAgent)
     {
-        var session = await GetSessionAsync(sessionToken);
-        if (session is null || session.ExpiresAt < DateTimeOffset.UtcNow)
+        var tenantId = _tenantAccessor.CurrentTenant?.TenantId ?? throw new InvalidOperationException("Tenant context required");
+        var hash = CryptoHelper.ComputeSha256Hex(sessionToken);
+        var now = DateTimeOffset.UtcNow;
+        var allowMultiple = _options.Value.AllowMultipleScans;
+        var truncatedIp = Truncate(mobileIp, 100);
+        var truncatedUa = Truncate(mobileUserAgent, 500);
+
+        if (_db.Database.IsInMemory())
+        {
+            var session = await GetSessionAsync(sessionToken);
+            if (session is null || session.ExpiresAt < now)
+            {
+                return false;
+            }
+
+            if (session.Status == QrSessionStatus.Pending || (allowMultiple && session.Status == QrSessionStatus.Scanned))
+            {
+                session.Status = QrSessionStatus.Scanned;
+                session.ScannedAt = now;
+                session.MobileIpAddress = truncatedIp;
+                session.MobileUserAgent = truncatedUa;
+
+                await _db.SaveChangesAsync();
+                return true;
+            }
+
+            return false;
+        }
+
+        var isSqlite = string.Equals(_db.Database.ProviderName, "Microsoft.EntityFrameworkCore.Sqlite", StringComparison.Ordinal);
+        var snapshot = await _db.QrLoginSessions.AsNoTracking()
+            .Where(s => s.TenantId == tenantId &&
+                        (s.SessionTokenHash == hash || (s.SessionToken != null && s.SessionToken == sessionToken)))
+            .Select(s => new { s.Id, s.Status, s.ExpiresAt })
+            .FirstOrDefaultAsync();
+        if (snapshot is null || snapshot.ExpiresAt < now)
         {
             return false;
         }
 
-        // Only update if not already scanned (unless AllowMultipleScans is true)
-        if (session.Status == QrSessionStatus.Pending || _options.Value.AllowMultipleScans)
+        var query = _db.QrLoginSessions.Where(s =>
+            s.Id == snapshot.Id &&
+            (s.Status == QrSessionStatus.Pending || (allowMultiple && s.Status == QrSessionStatus.Scanned)));
+        if (!isSqlite)
         {
-            session.Status = QrSessionStatus.Scanned;
-            session.ScannedAt = DateTimeOffset.UtcNow;
-            session.MobileIpAddress = mobileIp?.Length > 100 ? mobileIp[..100] : mobileIp;
-            session.MobileUserAgent = mobileUserAgent?.Length > 500 ? mobileUserAgent[..500] : mobileUserAgent;
-
-            await _db.SaveChangesAsync();
-            return true;
+            query = query.Where(s => s.ExpiresAt >= now);
         }
 
-        return false;
+        var updated = await query.ExecuteUpdateAsync(setters => setters
+            .SetProperty(s => s.Status, QrSessionStatus.Scanned)
+            .SetProperty(s => s.ScannedAt, now)
+            .SetProperty(s => s.MobileIpAddress, truncatedIp)
+            .SetProperty(s => s.MobileUserAgent, truncatedUa));
+
+        return updated > 0;
     }
 
     public async Task ExpireSessionAsync(string sessionToken)
     {
-        var session = await GetSessionAsync(sessionToken);
-        if (session is not null && session.Status != QrSessionStatus.Consumed)
+        var tenantId = _tenantAccessor.CurrentTenant?.TenantId ?? throw new InvalidOperationException("Tenant context required");
+        var hash = CryptoHelper.ComputeSha256Hex(sessionToken);
+
+        if (_db.Database.IsInMemory())
         {
-            session.Status = QrSessionStatus.Expired;
-            await _db.SaveChangesAsync();
+            var session = await GetSessionAsync(sessionToken);
+            if (session is not null && session.Status != QrSessionStatus.Consumed && session.Status != QrSessionStatus.Expired)
+            {
+                session.Status = QrSessionStatus.Expired;
+                await _db.SaveChangesAsync();
+            }
+            return;
         }
+
+        await _db.QrLoginSessions
+            .Where(s => s.TenantId == tenantId &&
+                        (s.SessionTokenHash == hash || (s.SessionToken != null && s.SessionToken == sessionToken)) &&
+                        s.Status != QrSessionStatus.Consumed &&
+                        s.Status != QrSessionStatus.Expired)
+            .ExecuteUpdateAsync(setters => setters.SetProperty(s => s.Status, QrSessionStatus.Expired));
     }
 
     public async Task<int> CleanupExpiredSessionsAsync(DateTimeOffset olderThan)

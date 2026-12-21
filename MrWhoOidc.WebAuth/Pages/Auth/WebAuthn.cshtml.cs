@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.RazorPages;
 using MrWhoOidc.Auth.Services;
 using MrWhoOidc.Auth.MultiTenancy;
+using MrWhoOidc.Auth.Utils;
 
 namespace MrWhoOidc.WebAuth.Pages.Auth;
 
@@ -20,9 +21,9 @@ public class WebAuthnModel(
 
     public async Task OnGetAsync()
     {
-        logger.LogInformation("🔑 [WebAuthn Page GET] ReturnUrl: {ReturnUrl}, Username: {Username}",
-            ReturnUrl ?? "(null)",
-            Username ?? "(null)");
+        logger.LogInformation("🔑 [WebAuthn Page GET] returnUrlHash={ReturnUrlHash}, usernameHash={UsernameHash}",
+            string.IsNullOrEmpty(ReturnUrl) ? "(null)" : Bucketization.Bucket(ReturnUrl),
+            string.IsNullOrEmpty(Username) ? "(null)" : Bucketization.Bucket(Username));
 
         // Load tenant branding for display
         var tenantContext = tenantAccessor.CurrentTenant;

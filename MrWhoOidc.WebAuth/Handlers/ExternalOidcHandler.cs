@@ -284,7 +284,16 @@ public sealed class ExternalOidcHandler : IExternalOidcHandler
         // Only trust the ID token received over the authenticated back channel from the token endpoint;
         // an id_token in the callback query string is attacker-controllable and must be ignored.
         var idToken = tokenResult.IdToken;
-        if (!string.IsNullOrEmpty(idToken) && !http.Items.ContainsKey("external.id_token"))
+        if (string.IsNullOrWhiteSpace(idToken))
+        {
+            _logger.LogWarning("External callback missing ID token from upstream token endpoint");
+            _metricsRecorder.RecordCallbackOutcome(false, cbStart, state.Provider, state.ClientId,
+                "missing_id_token", correlationPresent, handleStaleMarker);
+            return _errorHandler.CreateFriendlyError(state.ReturnUrl, state.ClientId, state.CorrelationHandle,
+                "Missing ID token from upstream IdP.", "missing_id_token");
+        }
+
+        if (!http.Items.ContainsKey("external.id_token"))
         {
             http.Items["external.id_token"] = idToken;
         }
@@ -294,30 +303,27 @@ public sealed class ExternalOidcHandler : IExternalOidcHandler
             Issuer = discovery.Response!.Issuer
         };
 
-        if (!string.IsNullOrEmpty(idToken))
+        var validationResult = await _tokenValidator.ValidateIdTokenAsync(
+            idToken, discovery.Response.JwksUri, discovery.Response.Issuer, cfg.ClientId, state.Nonce, http.RequestAborted);
+
+        if (!validationResult.Success)
         {
-            var validationResult = await _tokenValidator.ValidateIdTokenAsync(
-                idToken, discovery.Response.JwksUri, discovery.Response.Issuer, cfg.ClientId, state.Nonce, http.RequestAborted);
-
-            if (!validationResult.Success)
-            {
-                _logger.LogWarning("ID token validation failed: {Error}", validationResult.ErrorMessage);
-                _metricsRecorder.RecordCallbackOutcome(false, cbStart, state.Provider, state.ClientId,
-                    validationResult.ErrorCode!, correlationPresent, handleStaleMarker);
-                return _errorHandler.CreateFriendlyError(state.ReturnUrl, state.ClientId, state.CorrelationHandle,
-                    validationResult.ErrorMessage!, validationResult.ErrorCode);
-            }
-
-            userInfo.Subject = validationResult.Subject;
-            userInfo.Issuer = validationResult.Issuer;
-            userInfo.Email = validationResult.Email;
-            userInfo.EmailVerified = validationResult.EmailVerified;
-            userInfo.Name = validationResult.Name;
-            // Upstream acr/amr only count for a provider configured as trusted; otherwise the session records only
-            // that the user came through an external IdP, and local acr_values / MFA gates apply as for any login.
-            userInfo.Acr = cfg.TrustUpstreamAuthenticationContext ? validationResult.Acr : null;
-            userInfo.Amrs = cfg.TrustUpstreamAuthenticationContext ? validationResult.Amrs : null;
+            _logger.LogWarning("ID token validation failed: {Error}", validationResult.ErrorMessage);
+            _metricsRecorder.RecordCallbackOutcome(false, cbStart, state.Provider, state.ClientId,
+                validationResult.ErrorCode!, correlationPresent, handleStaleMarker);
+            return _errorHandler.CreateFriendlyError(state.ReturnUrl, state.ClientId, state.CorrelationHandle,
+                validationResult.ErrorMessage!, validationResult.ErrorCode);
         }
+
+        userInfo.Subject = validationResult.Subject;
+        userInfo.Issuer = validationResult.Issuer;
+        userInfo.Email = validationResult.Email;
+        userInfo.EmailVerified = validationResult.EmailVerified;
+        userInfo.Name = validationResult.Name;
+        // Upstream acr/amr only count for a provider configured as trusted; otherwise the session records only
+        // that the user came through an external IdP, and local acr_values / MFA gates apply as for any login.
+        userInfo.Acr = cfg.TrustUpstreamAuthenticationContext ? validationResult.Acr : null;
+        userInfo.Amrs = cfg.TrustUpstreamAuthenticationContext ? validationResult.Amrs : Array.Empty<string>();
 
         userInfo = await _tokenExchangeService.EnrichUserInfoAsync(
             userInfo, tokenResult.AccessToken, discovery.Response.UserinfoEndpoint, http.RequestAborted);

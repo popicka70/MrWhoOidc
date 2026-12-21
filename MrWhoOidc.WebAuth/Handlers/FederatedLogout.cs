@@ -1,6 +1,7 @@
 using System.Security.Claims;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Options;
 using System.Text.Json;
 using MrWhoOidc.Auth.Persistence;
@@ -45,6 +46,7 @@ internal sealed class UpstreamLogoutService : IUpstreamLogoutService
     private readonly AuthDbContext _db;
     private readonly IAuditSink _audit;
     private readonly IHttpClientFactory _httpClientFactory;
+    private readonly IConfiguration? _configuration;
 
     private const string CachePrefix = "fedlogout_state_";
     private const string DiscoCachePrefix = "fedlogout_disco_";
@@ -58,10 +60,12 @@ internal sealed class UpstreamLogoutService : IUpstreamLogoutService
         ILogger<UpstreamLogoutService> logger,
         AuthDbContext db,
         IHttpClientFactory http,
-        IAuditSink audit)
+        IAuditSink audit,
+        IConfiguration? configuration = null)
     {
         _cache = cache; _opts = opts; _logger = logger; _db = db; _audit = audit;
         _httpClientFactory = http;
+        _configuration = configuration;
         _stateProtector = dp.CreateProtector("federated-logout-state");
         _idTokenProtector = dp.CreateProtector("federated-logout-idtoken");
     }
@@ -139,6 +143,11 @@ internal sealed class UpstreamLogoutService : IUpstreamLogoutService
                 var httpc = _httpClientFactory.CreateClient(DiscoveryHttpClientName);
                 httpc.Timeout = TimeSpan.FromSeconds(10);
                 var discoUrl = string.IsNullOrWhiteSpace(cfg.DiscoveryUrl) ? cfg.Authority.TrimEnd('/') + "/.well-known/openid-configuration" : cfg.DiscoveryUrl!;
+                if (!IsAllowedEndpointUri(discoUrl))
+                {
+                    _audit.Emit("logout.federated.discovery.invalid_url", new { provider = idpName });
+                    return new FederatedRedirectResult(false, null, "invalid_discovery_url");
+                }
                 using var resp = await httpc.GetAsync(discoUrl, ct);
                 if (!resp.IsSuccessStatusCode)
                 {
@@ -170,6 +179,14 @@ internal sealed class UpstreamLogoutService : IUpstreamLogoutService
                 endSession = authority + "/v2/logout"; // heuristic first
                 _logger.LogDebug("end_session_endpoint not published for {Provider}; heuristic {Guess}", provider.Name, endSession);
                 _audit.Emit("logout.federated.discovery.heuristic", new { provider = idpName, guess = endSession });
+            }
+
+            // OIDC-17: require https:// for end_session_endpoint outside guarded dev/test configuration.
+            if (!IsAllowedEndpointUri(endSession))
+            {
+                _logger.LogWarning("Federated logout rejected end_session_endpoint with disallowed scheme for provider {Provider}", provider.Name);
+                _audit.Emit("logout.federated.invalid_end_session", new { provider = idpName });
+                return new FederatedRedirectResult(false, null, "invalid_end_session_endpoint");
             }
 
             var state = Guid.NewGuid().ToString("N");
@@ -242,4 +259,29 @@ internal sealed class UpstreamLogoutService : IUpstreamLogoutService
 
     // Same-origin paths only: rejects //host, /\host, bare hosts and absolute URLs.
     private static string SanitizeLocalReturn(string? url) => SafeRedirect.LocalOrDefault(url);
+
+    private bool IsAllowedEndpointUri(string endpoint)
+        => Uri.TryCreate(endpoint, UriKind.Absolute, out var uri)
+           && (string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
+               || (IsLocalHttpAllowed() && string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)));
+
+    private bool IsLocalHttpAllowed()
+    {
+        if (_configuration is null || !_configuration.GetValue<bool>("Testing:AllowLocalExternalOidcHttp"))
+        {
+            return false;
+        }
+
+        var env = _configuration["ASPNETCORE_ENVIRONMENT"] ?? _configuration["Environment"];
+        if (!string.Equals(env, "Development", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(env, "Staging", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(env, "Testing", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException(
+                "Testing:AllowLocalExternalOidcHttp is enabled but the environment is not Development/Staging/Testing. "
+                + "This flag disables SSRF protections and must not be enabled in production.");
+        }
+
+        return true;
+    }
 }

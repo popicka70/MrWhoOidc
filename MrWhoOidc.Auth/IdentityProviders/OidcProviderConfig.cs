@@ -47,6 +47,9 @@ public sealed class OidcProviderConfig
     public Dictionary<string, string>? ExtraAuthParams { get; set; }
 
     public static (bool ok, string? error) TryParse(string json, out OidcProviderConfig? cfg)
+        => TryParse(json, out cfg, allowHttp: true);
+
+    public static (bool ok, string? error) TryParse(string json, out OidcProviderConfig? cfg, bool allowHttp)
     {
         cfg = null;
         try
@@ -58,6 +61,10 @@ public sealed class OidcProviderConfig
             if (cfg is null) return (false, "Empty config");
             // Minimal validation
             if (string.IsNullOrWhiteSpace(cfg.Authority)) return (false, "Authority is required");
+            if (!IsAllowedUri(cfg.Authority, allowHttp))
+                return (false, allowHttp ? "Authority must be an absolute http or https URI" : "Authority must be an absolute https URI");
+            if (!string.IsNullOrWhiteSpace(cfg.DiscoveryUrl) && !IsAllowedUri(cfg.DiscoveryUrl, allowHttp))
+                return (false, allowHttp ? "DiscoveryUrl must be an absolute http or https URI" : "DiscoveryUrl must be an absolute https URI");
             if (string.IsNullOrWhiteSpace(cfg.ClientId)) return (false, "ClientId is required");
             return (true, null);
         }
@@ -66,6 +73,11 @@ public sealed class OidcProviderConfig
             return (false, ex.Message);
         }
     }
+
+    private static bool IsAllowedUri(string value, bool allowHttp)
+        => Uri.TryCreate(value, UriKind.Absolute, out var uri)
+           && (string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
+               || (allowHttp && string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)));
 }
 
 public sealed class TokenValidationOptions

@@ -359,11 +359,28 @@ internal sealed class ExternalOidcUserProvisioner : IExternalOidcUserProvisioner
                             ErrorMessage = "An account with this email already exists. Please sign in instead."
                         };
                     }
+
+                    // Fail closed on any unexpected registration outcome rather than falling through to direct provisioning.
+                    _logger.LogWarning("Auto-approval returned unexpected outcome {Outcome} for provider {Provider}",
+                        registrationResult.Outcome, provider);
+                    return new UserProvisioningResult
+                    {
+                        Success = false,
+                        Outcome = "auto_approval_failed",
+                        ErrorCode = "auto_approval_failed",
+                        ErrorMessage = "Unable to complete external sign-in registration. Please try again."
+                    };
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogWarning(ex, "Auto-approval failed for {Email}, falling back to standard provisioning", userEmail);
-                    // Fall through to standard auto-provisioning if something goes wrong
+                    _logger.LogWarning(ex, "Auto-approval failed for provider {Provider}; failing closed", provider);
+                    return new UserProvisioningResult
+                    {
+                        Success = false,
+                        Outcome = "auto_approval_failed",
+                        ErrorCode = "auto_approval_failed",
+                        ErrorMessage = "Unable to complete external sign-in registration. Please try again."
+                    };
                 }
             }
 
@@ -372,9 +389,8 @@ internal sealed class ExternalOidcUserProvisioner : IExternalOidcUserProvisioner
                 provider, issuer, subject, userEmail, userName, clientEntity, emailVerifiedByProvider, cancellationToken);
             if (autoProvisionedUserId is null)
             {
-                // V4: the asserted email or username belongs to an existing account in another tenant. Creating a
-                // user here would link it to that account, so the upstream IdP (possibly one a tenant admin added)
-                // would control it. The owner signs in and links the provider from their account instead.
+                // The asserted email or username belongs to an existing local user (this tenant) or account (another
+                // tenant). Never attach an ExternalIdentity without proof-of-ownership confirmation.
                 return new UserProvisioningResult
                 {
                     Success = false,
@@ -406,7 +422,7 @@ internal sealed class ExternalOidcUserProvisioner : IExternalOidcUserProvisioner
         };
     }
 
-    /// <returns>The user id, or null when the identity collides with an existing account outside this tenant.</returns>
+    /// <returns>The newly created user id, or null when the identity collides with an existing local user or account.</returns>
     private async Task<Guid?> AutoProvisionUserAsync(
         string provider,
         string issuer,
@@ -421,62 +437,69 @@ internal sealed class ExternalOidcUserProvisioner : IExternalOidcUserProvisioner
         var normalizedEmail = EmailNormalizer.NormalizeForLookup(email);
         var usernameCandidate = normalizedEmail ?? baseUsername;
 
-        var user = await _db.Users.FirstOrDefaultAsync(
+        var existingUser = await _db.Users.FirstOrDefaultAsync(
             u => u.Username == usernameCandidate || (normalizedEmail != null && u.NormalizedEmail == normalizedEmail),
             cancellationToken);
+        if (existingUser is null && !string.IsNullOrWhiteSpace(email))
+        {
+            existingUser = await FindUserByEmailAsync(email, cancellationToken);
+        }
+
+        if (existingUser is not null)
+        {
+            // OIDC-1: never attach an ExternalIdentity to an existing local user during auto-provisioning,
+            // even when AllowExternalEmailLinking is false. Proof of ownership is mandatory.
+            _logger.LogWarning("External auto-provisioning refused for provider {Provider}: a local user already exists", provider);
+            return null;
+        }
 
         var tenantId = clientEntity?.TenantId
             ?? _tenantAccessor.CurrentTenant?.TenantId
             ?? Guid.Empty;
-        var userWasCreated = false;
 
-        if (user is null)
+        if (await _accountProvisioner.FindConflictingAccountAsync(null, usernameCandidate, normalizedEmail, cancellationToken) is not null)
         {
-            if (await _accountProvisioner.FindConflictingAccountAsync(null, usernameCandidate, normalizedEmail, cancellationToken) is not null)
+            _logger.LogWarning("External auto-provisioning refused for provider {Provider}: the asserted identity belongs to an existing account", provider);
+            return null;
+        }
+
+        string? emailForUser = email;
+        if (!string.IsNullOrEmpty(email))
+        {
+            try
             {
-                _logger.LogWarning("External auto-provisioning refused for provider {Provider}: the asserted identity belongs to an existing account", provider);
-                return null;
+                emailForUser = EmailNormalizer.FormatForStorage(email, required: true, out var normalizedFromFormat);
+                normalizedEmail = normalizedFromFormat ?? normalizedEmail;
+                usernameCandidate = normalizedEmail ?? usernameCandidate;
             }
-
-            string? emailForUser = email;
-            if (!string.IsNullOrEmpty(email))
+            catch (ValidationException)
             {
-                try
-                {
-                    emailForUser = EmailNormalizer.FormatForStorage(email, required: true, out var normalizedFromFormat);
-                    normalizedEmail = normalizedFromFormat ?? normalizedEmail;
-                    usernameCandidate = normalizedEmail ?? usernameCandidate;
-                }
-                catch (ValidationException)
-                {
-                    emailForUser = null;
-                }
+                emailForUser = null;
             }
+        }
 
-            user = new User
-            {
-                TenantId = tenantId,
-                Username = usernameCandidate,
-                Email = emailForUser,
-                EmailVerified = emailVerifiedByProvider,
-                EmailVerifiedAt = emailVerifiedByProvider ? DateTimeOffset.UtcNow : null,
-                Name = name ?? (emailForUser ?? baseUsername)
-            };
-            _db.Users.Add(user);
-            await _db.SaveChangesAsync(cancellationToken);
-            await _accountProvisioner.EnsureAsync(user, tenantId, clientEntity?.RealmId, isTenantAdmin: false, cancellationToken);
-            userWasCreated = true;
+        var user = new User
+        {
+            TenantId = tenantId,
+            Username = usernameCandidate,
+            Email = emailForUser,
+            EmailVerified = emailVerifiedByProvider,
+            EmailVerifiedAt = emailVerifiedByProvider ? DateTimeOffset.UtcNow : null,
+            Name = name ?? (emailForUser ?? baseUsername)
+        };
+        _db.Users.Add(user);
+        await _db.SaveChangesAsync(cancellationToken);
+        await _accountProvisioner.EnsureAsync(user, tenantId, clientEntity?.RealmId, isTenantAdmin: false, cancellationToken);
 
-            if (!string.IsNullOrWhiteSpace(user.Email))
+        if (!string.IsNullOrWhiteSpace(user.Email))
+        {
+            try
             {
-                try
-                {
-                    await _emailWorkflow.SendPrimaryAsync(user, cancellationToken);
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "Failed to dispatch confirmation email for externally provisioned user {UserId}", user.Id);
-                }
+                await _emailWorkflow.SendPrimaryAsync(user, cancellationToken);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to dispatch confirmation email for externally provisioned user {UserId}", user.Id);
             }
         }
 
@@ -494,7 +517,7 @@ internal sealed class ExternalOidcUserProvisioner : IExternalOidcUserProvisioner
         await _db.SaveChangesAsync(cancellationToken);
 
         // Auto-assign only for newly created users, and only when the resolved client opts in.
-        if (userWasCreated && clientEntity is not null && clientEntity.AutoAssignNewUsersToClient && user.TenantId == clientEntity.TenantId)
+        if (clientEntity is not null && clientEntity.AutoAssignNewUsersToClient && user.TenantId == clientEntity.TenantId)
         {
             var exists = await _db.UserClientAssignments.AnyAsync(
                 a => a.UserId == user.Id && a.ClientId == clientEntity.Id && a.RealmId == clientEntity.RealmId,
@@ -525,28 +548,7 @@ internal sealed class ExternalOidcUserProvisioner : IExternalOidcUserProvisioner
             }
         }
 
-        if (!userWasCreated)
-        {
-            await EnsureAccountForExistingUserAsync(user, clientEntity, cancellationToken);
-        }
-
         return user.Id;
-    }
-
-    /// <summary>
-    /// Backfills the account link of a user that already existed in this tenant. A legacy unlinked row whose
-    /// email belongs to another account stays unlinked (as before): it is never adopted here.
-    /// </summary>
-    private async Task EnsureAccountForExistingUserAsync(User user, Client? clientEntity, CancellationToken cancellationToken)
-    {
-        try
-        {
-            await _accountProvisioner.EnsureAsync(user, user.TenantId, clientEntity?.RealmId, isTenantAdmin: false, cancellationToken);
-        }
-        catch (AccountLinkConflictException ex)
-        {
-            _logger.LogWarning("User {UserId} left unlinked: its identifiers belong to account {AccountId}", user.Id, ex.AccountId);
-        }
     }
 
     private async Task<User?> FindUserByEmailAsync(string email, CancellationToken ct)

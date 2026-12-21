@@ -45,9 +45,10 @@ public sealed class CibaGrantHandler(
             return new GrantExecutionResult(true, false, ErrorResult(OAuthConstants.ErrorCodes.InvalidRequest, "Missing auth_req_id"));
         }
 
-        // Find the CIBA request entry
+        // Find the CIBA request entry by SHA-256 hash (OIDC-8: raw auth_req_id is never stored at rest).
+        var authReqIdHash = CryptoHelper.ComputeSha256Hex(authReqId);
         var entry = await db.CibaAuthenticationRequests
-            .FirstOrDefaultAsync(r => r.AuthReqId == authReqId && r.TenantId == context.TenantId, context.Http.RequestAborted);
+            .FirstOrDefaultAsync(r => r.AuthReqId == authReqIdHash && r.TenantId == context.TenantId, context.Http.RequestAborted);
 
         if (entry == null)
         {
@@ -75,11 +76,20 @@ public sealed class CibaGrantHandler(
         // Check expiration
         if (entry.ExpiresAt < DateTimeOffset.UtcNow)
         {
-            // Mark as expired if not already
+            // Mark as expired if not already (atomic conditional update on relational stores)
             if (entry.Status == CibaRequestStatus.Pending)
             {
-                entry.Status = CibaRequestStatus.Expired;
-                await db.SaveChangesAsync(context.Http.RequestAborted);
+                if (db.Database.IsInMemory())
+                {
+                    entry.Status = CibaRequestStatus.Expired;
+                    await db.SaveChangesAsync(context.Http.RequestAborted);
+                }
+                else
+                {
+                    await db.CibaAuthenticationRequests
+                        .Where(dc => dc.Id == entry.Id && dc.Status == CibaRequestStatus.Pending)
+                        .ExecuteUpdateAsync(s => s.SetProperty(dc => dc.Status, CibaRequestStatus.Expired), context.Http.RequestAborted);
+                }
             }
             logger.LogInformation("[CIBA] Expired auth_req_id for client {ClientHash}", Bucketization.Bucket(context.ClientId));
             return new GrantExecutionResult(true, false, ErrorResult(OAuthConstants.ErrorCodes.ExpiredToken, "auth_req_id has expired"));
@@ -102,21 +112,30 @@ public sealed class CibaGrantHandler(
             }
         }
 
-        // Update last polled time
-        entry.LastPolledAt = DateTimeOffset.UtcNow;
-
         // Check status
         switch (entry.Status)
         {
             case CibaRequestStatus.Pending:
+                // Update last polled time only when keeping the pending row alive.
+                entry.LastPolledAt = DateTimeOffset.UtcNow;
                 await db.SaveChangesAsync(context.Http.RequestAborted);
                 return new GrantExecutionResult(true, false,
                     ErrorResult(OAuthConstants.ErrorCodes.AuthorizationPending, "User has not yet authorized this request"));
 
             case CibaRequestStatus.Denied:
-                // Clean up
-                db.CibaAuthenticationRequests.Remove(entry);
-                await db.SaveChangesAsync(context.Http.RequestAborted);
+                // Clean up atomically on relational stores
+                if (db.Database.IsInMemory())
+                {
+                    db.CibaAuthenticationRequests.Remove(entry);
+                    await db.SaveChangesAsync(context.Http.RequestAborted);
+                }
+                else
+                {
+                    await db.CibaAuthenticationRequests
+                        .Where(dc => dc.Id == entry.Id && dc.Status == CibaRequestStatus.Denied)
+                        .ExecuteDeleteAsync(context.Http.RequestAborted);
+                    db.Entry(entry).State = EntityState.Detached;
+                }
                 logger.LogInformation("[CIBA] User denied authorization for client {ClientHash}", Bucketization.Bucket(context.ClientId));
                 return new GrantExecutionResult(true, false,
                     ErrorResult(OAuthConstants.ErrorCodes.AccessDenied, "User denied authorization"));
@@ -142,17 +161,31 @@ public sealed class CibaGrantHandler(
                 ErrorResult(OAuthConstants.ErrorCodes.ServerError, "Missing user information"));
         }
 
-        // Atomically claim the authorized entry. If another concurrent request already
-        // consumed it, the entry won't be found in Authorized state.
-        var toDelete = await db.CibaAuthenticationRequests
-            .Where(dc => dc.Id == entry.Id && dc.Status == CibaRequestStatus.Authorized)
-            .FirstOrDefaultAsync(context.Http.RequestAborted);
-        int deleted = 0;
-        if (toDelete != null)
+        // Atomically claim the authorized entry via conditional DELETE on relational stores so concurrent
+        // redemptions cannot both issue tokens (OIDC-10).
+        int deleted;
+        if (db.Database.IsInMemory())
         {
-            db.CibaAuthenticationRequests.Remove(toDelete);
-            await db.SaveChangesAsync(context.Http.RequestAborted);
-            deleted = 1;
+            var toDelete = await db.CibaAuthenticationRequests
+                .Where(dc => dc.Id == entry.Id && dc.Status == CibaRequestStatus.Authorized)
+                .FirstOrDefaultAsync(context.Http.RequestAborted);
+            if (toDelete != null)
+            {
+                db.CibaAuthenticationRequests.Remove(toDelete);
+                await db.SaveChangesAsync(context.Http.RequestAborted);
+                deleted = 1;
+            }
+            else
+            {
+                deleted = 0;
+            }
+        }
+        else
+        {
+            deleted = await db.CibaAuthenticationRequests
+                .Where(dc => dc.Id == entry.Id && dc.Status == CibaRequestStatus.Authorized)
+                .ExecuteDeleteAsync(context.Http.RequestAborted);
+            db.Entry(entry).State = EntityState.Detached;
         }
         if (deleted == 0)
         {

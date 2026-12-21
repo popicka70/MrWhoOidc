@@ -73,6 +73,11 @@ internal sealed class ExternalOidcRequestBuilder : IExternalOidcRequestBuilder
         string codeChallenge,
         string returnUrl)
     {
+        if (!IsAllowedEndpointUri(discovery.AuthorizationEndpoint))
+        {
+            throw new InvalidOperationException("Upstream authorization endpoint must use https.");
+        }
+
         var callback = (provider.TenantId is null ? http.GetPlatformIssuer() : http.GetIssuer()) + "/auth/external/callback";
         var responseType = string.IsNullOrWhiteSpace(config.ResponseType) ? OAuthConstants.ResponseTypes.Code : config.ResponseType.Trim();
 
@@ -244,6 +249,12 @@ internal sealed class ExternalOidcRequestBuilder : IExternalOidcRequestBuilder
     {
         try
         {
+            if (!IsAllowedEndpointUri(parEndpoint))
+            {
+                _logger.LogWarning("PAR endpoint rejected due to disallowed scheme; falling back to direct redirect");
+                return null;
+            }
+
             Dictionary<string, string> body;
             if (!string.IsNullOrEmpty(requestJwt))
             {
@@ -321,20 +332,36 @@ internal sealed class ExternalOidcRequestBuilder : IExternalOidcRequestBuilder
         return (verifier, challenge);
     }
 
+    private bool IsAllowedEndpointUri(string endpoint)
+        => Uri.TryCreate(endpoint, UriKind.Absolute, out var uri)
+           && (string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
+               || (IsLocalHttpAllowed() && string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)));
+
+    private bool IsLocalHttpAllowed()
+    {
+        if (!_configuration.GetValue<bool>("Testing:AllowLocalExternalOidcHttp"))
+        {
+            return false;
+        }
+
+        // Guard against accidental production enablement: only allow in Development/Staging/Testing
+        var env = _configuration["ASPNETCORE_ENVIRONMENT"] ?? _configuration["Environment"];
+        if (!string.Equals(env, "Development", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(env, "Staging", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(env, "Testing", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException(
+                "Testing:AllowLocalExternalOidcHttp is enabled but the environment is not Development/Staging/Testing. "
+                + "This flag disables SSRF protections and must not be enabled in production.");
+        }
+
+        return true;
+    }
+
     private (HttpClient Client, bool Dispose) CreateOutboundHttpClient(TimeSpan timeout)
     {
-        if (_configuration.GetValue<bool>("Testing:AllowLocalExternalOidcHttp"))
+        if (IsLocalHttpAllowed())
         {
-            // Guard against accidental production enablement: only allow in Development/Staging
-            var env = _configuration["ASPNETCORE_ENVIRONMENT"] ?? _configuration["Environment"];
-            if (!string.Equals(env, "Development", StringComparison.OrdinalIgnoreCase)
-                && !string.Equals(env, "Staging", StringComparison.OrdinalIgnoreCase)
-                && !string.Equals(env, "Testing", StringComparison.OrdinalIgnoreCase))
-            {
-                throw new InvalidOperationException(
-                    "Testing:AllowLocalExternalOidcHttp is enabled but the environment is not Development/Staging/Testing. "
-                    + "This flag disables SSRF protections and must not be enabled in production.");
-            }
             var client = _httpFactory.CreateClient();
             return (client, false);
         }

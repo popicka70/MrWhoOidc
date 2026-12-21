@@ -9,6 +9,7 @@ using MrWhoOidc.WebAuth.TokenEndpoint.Grants;
 using MrWhoOidc.Auth.Services;
 using MrWhoOidc.Auth.MultiTenancy;
 using MrWhoOidc.Auth.Protocols;
+using MrWhoOidc.Auth.Utils;
 using System.Text.Json;
 using System.Text;
 using System.Net.Http.Headers;
@@ -229,9 +230,11 @@ public sealed class CibaIntegrationTests
         Assert.IsFalse(result1.Success);
         Assert.IsNotNull(result1.Result);
 
-        // Authorize the entry
-        var entry = await db.CibaAuthenticationRequests.FirstOrDefaultAsync(r => r.AuthReqId == authReqId);
+        // Authorize the entry (stored by SHA-256 hash — OIDC-8)
+        var authReqIdHash = CryptoHelper.ComputeSha256Hex(authReqId!);
+        var entry = await db.CibaAuthenticationRequests.FirstOrDefaultAsync(r => r.AuthReqId == authReqIdHash);
         Assert.IsNotNull(entry);
+        Assert.AreEqual(authReqId, notification.LastAuthReqId, "outbound notification receives raw auth_req_id without mutating stored entity");
         entry.Status = CibaRequestStatus.Authorized;
         entry.UserId = user.Id;
         // Bypass polling slow-down by setting last polled time to the past
@@ -289,7 +292,7 @@ public sealed class CibaIntegrationTests
         var authReqId = doc.RootElement.GetProperty("auth_req_id").GetString();
         Assert.IsNotNull(authReqId);
 
-        var entry = await db.CibaAuthenticationRequests.FirstOrDefaultAsync(r => r.AuthReqId == authReqId);
+        var entry = await db.CibaAuthenticationRequests.FirstOrDefaultAsync(r => r.AuthReqId == CryptoHelper.ComputeSha256Hex(authReqId!));
         Assert.IsNotNull(entry);
         Assert.AreEqual("notify-123", entry.ClientNotificationToken);
     }
@@ -336,7 +339,7 @@ public sealed class CibaIntegrationTests
         Assert.IsFalse(string.IsNullOrEmpty(authReqId));
 
         // Force expiry in DB
-        var entry = await db.CibaAuthenticationRequests.FirstOrDefaultAsync(r => r.AuthReqId == authReqId);
+        var entry = await db.CibaAuthenticationRequests.FirstOrDefaultAsync(r => r.AuthReqId == CryptoHelper.ComputeSha256Hex(authReqId!));
         Assert.IsNotNull(entry);
         entry.ExpiresAt = DateTimeOffset.UtcNow.AddSeconds(-1);
         await db.SaveChangesAsync();
@@ -421,7 +424,7 @@ public sealed class CibaIntegrationTests
         var authReqId = doc.RootElement.GetProperty("auth_req_id").GetString();
         Assert.IsFalse(string.IsNullOrEmpty(authReqId));
 
-        var entry = await db.CibaAuthenticationRequests.FirstOrDefaultAsync(r => r.AuthReqId == authReqId);
+        var entry = await db.CibaAuthenticationRequests.FirstOrDefaultAsync(r => r.AuthReqId == CryptoHelper.ComputeSha256Hex(authReqId!));
         Assert.IsNotNull(entry);
         Assert.AreEqual(5, entry.RequestedExpiresIn);
     }
@@ -469,7 +472,7 @@ public sealed class CibaIntegrationTests
         var authReqId = doc.RootElement.GetProperty("auth_req_id").GetString();
         Assert.IsNotNull(authReqId);
 
-        var entry = await db.CibaAuthenticationRequests.FirstOrDefaultAsync(r => r.AuthReqId == authReqId);
+        var entry = await db.CibaAuthenticationRequests.FirstOrDefaultAsync(r => r.AuthReqId == CryptoHelper.ComputeSha256Hex(authReqId!));
         Assert.IsNotNull(entry);
     }
 

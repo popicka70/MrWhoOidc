@@ -222,10 +222,11 @@ public sealed class AuthorizeRequestResolver(
                 return new AuthorizeRequestResolution(null, jarClientId, clientBucket, mode, false, "invalid_request", "client_id in query does not match request object", requestSize);
             }
 
-            // Immutability check
+            // Immutability check (RFC 9101 §6.3): signed request object values are authoritative, including state.
             if (!IsSameOrEmpty(qp.response_type, jarRequest.response_type) ||
                 !IsSameOrEmpty(qp.redirect_uri, jarRequest.redirect_uri) ||
                 !IsSameOrEmpty(qp.scope, jarRequest.scope) ||
+                !IsSameOrEmpty(qp.state, jarRequest.state) ||
                 !IsSameOrEmpty(qp.nonce, jarRequest.nonce) ||
                 !IsSameOrEmpty(qp.code_challenge, jarRequest.code_challenge) ||
                 !IsSameOrEmpty(qp.code_challenge_method, jarRequest.code_challenge_method) ||
@@ -237,7 +238,6 @@ public sealed class AuthorizeRequestResolver(
             }
 
             effectiveReq = jarRequest;
-            if (!string.IsNullOrEmpty(qp.state)) effectiveReq = effectiveReq with { state = qp.state };
         }
         else
         {

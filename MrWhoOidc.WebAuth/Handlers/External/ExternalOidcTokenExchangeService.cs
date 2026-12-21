@@ -1,5 +1,3 @@
-using System.IdentityModel.Tokens.Jwt;
-using System.Security.Claims;
 using System.Text.Json;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
@@ -85,6 +83,16 @@ internal sealed class ExternalOidcTokenExchangeService : IExternalOidcTokenExcha
         string codeVerifier,
         CancellationToken cancellationToken)
     {
+        if (!IsAllowedEndpointUri(tokenEndpoint))
+        {
+            return new TokenExchangeResult
+            {
+                Success = false,
+                ErrorCode = "invalid_token_endpoint",
+                ErrorMessage = "Token endpoint must use https."
+            };
+        }
+
         var form = new Dictionary<string, string?>
         {
             ["grant_type"] = "authorization_code",
@@ -171,6 +179,12 @@ internal sealed class ExternalOidcTokenExchangeService : IExternalOidcTokenExcha
         if (userinfoEndpoint is null || string.IsNullOrEmpty(accessToken))
             return baseInfo;
 
+        if (!IsAllowedEndpointUri(userinfoEndpoint))
+        {
+            _logger.LogWarning("Skipping userinfo fetch from non-HTTPS endpoint {Endpoint}", userinfoEndpoint);
+            return baseInfo;
+        }
+
         if (!string.IsNullOrEmpty(baseInfo.Subject) &&
             !string.IsNullOrEmpty(baseInfo.Email) &&
             !string.IsNullOrEmpty(baseInfo.Name) &&
@@ -215,11 +229,6 @@ internal sealed class ExternalOidcTokenExchangeService : IExternalOidcTokenExcha
             _logger.LogWarning(ex, "Failed to fetch userinfo from {Endpoint}", userinfoEndpoint);
         }
 
-        if (string.IsNullOrEmpty(baseInfo.Subject) && !string.IsNullOrEmpty(accessToken))
-        {
-            baseInfo.Subject = TryExtractSubFromJwt(accessToken);
-        }
-
         return baseInfo;
     }
 
@@ -250,42 +259,36 @@ internal sealed class ExternalOidcTokenExchangeService : IExternalOidcTokenExcha
         return null;
     }
 
-    private string? TryExtractSubFromJwt(string jwt)
-    {
-        if (jwt.Count(c => c == '.') != 2)
-            return null;
+    private bool IsAllowedEndpointUri(string endpoint)
+        => Uri.TryCreate(endpoint, UriKind.Absolute, out var uri)
+           && (string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
+               || (IsLocalHttpAllowed() && string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)));
 
-        try
+    private bool IsLocalHttpAllowed()
+    {
+        if (!_configuration.GetValue<bool>("Testing:AllowLocalExternalOidcHttp"))
         {
-            var handler = new JwtSecurityTokenHandler();
-            var jwtToken = handler.ReadJwtToken(jwt);
-            return jwtToken.Claims.FirstOrDefault(c => c.Type == "sub")?.Value
-                ?? jwtToken.Claims.FirstOrDefault(c => c.Type == "oid")?.Value
-                ?? jwtToken.Claims.FirstOrDefault(c => c.Type == "uid")?.Value
-                ?? jwtToken.Claims.FirstOrDefault(c => c.Type == "id")?.Value
-                ?? jwtToken.Claims.FirstOrDefault(c => c.Type == ClaimTypes.NameIdentifier)?.Value;
+            return false;
         }
-        catch (Exception ex)
+
+        // Guard against accidental production enablement: only allow in Development/Staging/Testing
+        var env = _configuration["ASPNETCORE_ENVIRONMENT"] ?? _configuration["Environment"];
+        if (!string.Equals(env, "Development", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(env, "Staging", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(env, "Testing", StringComparison.OrdinalIgnoreCase))
         {
-            _logger.LogWarning(ex, "Failed to extract sub from JWT");
-            return null;
+            throw new InvalidOperationException(
+                "Testing:AllowLocalExternalOidcHttp is enabled but the environment is not Development/Staging/Testing. "
+                + "This flag disables SSRF protections and must not be enabled in production.");
         }
+
+        return true;
     }
 
     private (HttpClient Client, bool Dispose) CreateOutboundHttpClient(TimeSpan timeout)
     {
-        if (_configuration.GetValue<bool>("Testing:AllowLocalExternalOidcHttp"))
+        if (IsLocalHttpAllowed())
         {
-            // Guard against accidental production enablement: only allow in Development/Staging
-            var env = _configuration["ASPNETCORE_ENVIRONMENT"] ?? _configuration["Environment"];
-            if (!string.Equals(env, "Development", StringComparison.OrdinalIgnoreCase)
-                && !string.Equals(env, "Staging", StringComparison.OrdinalIgnoreCase)
-                && !string.Equals(env, "Testing", StringComparison.OrdinalIgnoreCase))
-            {
-                throw new InvalidOperationException(
-                    "Testing:AllowLocalExternalOidcHttp is enabled but the environment is not Development/Staging/Testing. "
-                    + "This flag disables SSRF protections and must not be enabled in production.");
-            }
             var client = _httpFactory.CreateClient();
             return (client, false);
         }

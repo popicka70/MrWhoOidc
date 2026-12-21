@@ -9,6 +9,7 @@ using MrWhoOidc.Auth.Persistence;
 using MrWhoOidc.Auth.Protocols;
 using MrWhoOidc.Auth.Services;
 using MrWhoOidc.Auth.Options;
+using MrWhoOidc.Auth.Utils;
 using MrWhoOidc.WebAuth.Handlers;
 using System.IdentityModel.Tokens.Jwt;
 using System.Net;
@@ -907,9 +908,11 @@ public sealed class CibaTests
         var json = JsonDocument.Parse(body);
         var authReqId = json.RootElement.GetProperty("auth_req_id").GetString();
 
-        // Verify the request was persisted
-        var storedEntry = await db.CibaAuthenticationRequests.FirstOrDefaultAsync(r => r.AuthReqId == authReqId);
+        // Verify the request was persisted with only the SHA-256 hash of auth_req_id (OIDC-8)
+        var authReqIdHash = CryptoHelper.ComputeSha256Hex(authReqId!);
+        var storedEntry = await db.CibaAuthenticationRequests.FirstOrDefaultAsync(r => r.AuthReqId == authReqIdHash);
         Assert.IsNotNull(storedEntry);
+        Assert.AreNotEqual(authReqId, storedEntry.AuthReqId);
         Assert.AreEqual("ciba-client", storedEntry.ClientId);
         // The hint is resolved to the target user's id so only that user can approve (C11).
         var hintedUserId = (await db.Users.SingleAsync(u => u.Email == "user@example.com")).Id;
@@ -1210,11 +1213,11 @@ public sealed class CibaTests
         private readonly bool _ok;
         private readonly ClaimsPrincipal? _principal;
 
-        public StubTokenValidator(bool ok = true, string subject = "test-user")
+        public StubTokenValidator(bool ok = true, string subject = "test-user", string audience = "ciba-client")
         {
             _ok = ok;
             _principal = ok
-                ? new ClaimsPrincipal(new ClaimsIdentity([new Claim("sub", subject)], "test"))
+                ? new ClaimsPrincipal(new ClaimsIdentity([new Claim("sub", subject), new Claim("aud", audience)], "test"))
                 : null;
         }
 

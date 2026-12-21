@@ -1,4 +1,5 @@
 using MrWhoOidc.Auth.Persistence;
+using MrWhoOidc.Auth.Utils;
 
 namespace MrWhoOidc.WebAuth.Handlers;
 
@@ -32,10 +33,11 @@ public sealed class DefaultCibaNotificationService(ILogger<DefaultCibaNotificati
 {
     public Task NotifyUserAsync(CibaAuthenticationRequest request, CancellationToken cancellationToken = default)
     {
-        // Default implementation just logs - in production, implement actual notification
-        logger.LogInformation("[CIBA] User notification requested for auth_req_id={AuthReqId}, user_hint={UserHint}. " +
+        // OIDC-8: tokenize auth_req_id and user_hint before logging so bearer handles and PII never reach logs.
+        logger.LogInformation("[CIBA] User notification requested for authReqIdHash={AuthReqIdHash}, userHintHash={UserHintHash}. " +
             "Configure a real notification service for production use.",
-            request.AuthReqId, request.UserIdentifierHint);
+            Bucketization.Bucket(request.AuthReqId),
+            Bucketization.Bucket(request.UserIdentifierHint ?? string.Empty));
 
         // A real implementation would:
         // 1. Look up the user by login_hint (email, phone, etc.)
@@ -49,17 +51,18 @@ public sealed class DefaultCibaNotificationService(ILogger<DefaultCibaNotificati
     {
         // For ping mode, we need to POST to the client's backchannel_client_notification_endpoint
         // with the client_notification_token they provided
+        var authReqIdHash = Bucketization.Bucket(request.AuthReqId);
 
         if (string.IsNullOrEmpty(request.ClientNotificationToken))
         {
-            logger.LogWarning("[CIBA] Cannot send ping notification - no client_notification_token for auth_req_id={AuthReqId}",
-                request.AuthReqId);
+            logger.LogWarning("[CIBA] Cannot send ping notification - no client_notification_token for authReqIdHash={AuthReqIdHash}",
+                authReqIdHash);
             return;
         }
 
-        logger.LogInformation("[CIBA] Ping notification would be sent for auth_req_id={AuthReqId}. " +
+        logger.LogInformation("[CIBA] Ping notification would be sent for authReqIdHash={AuthReqIdHash}. " +
             "Configure client's backchannel_client_notification_endpoint for production use.",
-            request.AuthReqId);
+            authReqIdHash);
 
         // A real implementation would:
         // 1. Look up the client's backchannel_client_notification_endpoint

@@ -166,6 +166,15 @@ internal sealed class WebAuthnService : IWebAuthnService
 
             var transports = attestationResponse.Transports ?? attestationResponse.Response.Transports;
 
+            var requireVerifiedAttestation = effectiveOptions.ValidateAaguid || effectiveOptions.AllowedAaguids.Count > 0;
+            if (requireVerifiedAttestation)
+            {
+                _logger.LogWarning(
+                    "WebAuthn registration blocked for user {UserId}: ValidateAaguid/AllowedAaguids is configured but attestation statement verification against FIDO MDS is not implemented",
+                    user.Id);
+                return (false, null, UnsupportedAaguidPolicyError);
+            }
+
             // Cryptographic verification
             var result = WebAuthnCrypto.VerifyRegistration(
                 clientDataJson: attestationResponse.Response.ClientDataJSON,
@@ -174,7 +183,8 @@ internal sealed class WebAuthnService : IWebAuthnService
                 expectedChallenge: session.Challenge,
                 rpId: effectiveOptions.RelyingPartyId,
                 expectedOrigins: origins,
-                requireUserVerification: RequiresUserVerification(effectiveOptions.UserVerification));
+                requireUserVerification: RequiresUserVerification(effectiveOptions.UserVerification),
+                requireVerifiedAttestation: requireVerifiedAttestation);
 
             var aaguidBase64 = result.AaGuid.Length == 16 && result.AaGuid.Any(b => b != 0)
                 ? Convert.ToBase64String(result.AaGuid)
@@ -578,6 +588,9 @@ internal sealed class WebAuthnService : IWebAuthnService
     private static string? ParseAttestation(string value) => value;
     private static string? ParseAttachment(string? value) => value;
 
+    internal const string UnsupportedAaguidPolicyError =
+        "AAGUID attestation policy cannot be enforced because attestation statement verification against FIDO MDS is not supported";
+
     internal static string? ValidateAaguidPolicy(string? credentialAaguidBase64, bool validateAaguid, IReadOnlyList<string>? allowedAaguids)
     {
         var hasAllowlist = allowedAaguids is { Count: > 0 };
@@ -586,27 +599,10 @@ internal sealed class WebAuthnService : IWebAuthnService
             return null;
         }
 
-        if (string.IsNullOrWhiteSpace(credentialAaguidBase64))
-        {
-            return "Authenticator AAGUID is required by WebAuthn policy";
-        }
-
-        if (!hasAllowlist)
-        {
-            return null;
-        }
-
-        var normalizedCredential = NormalizeAaguidValue(credentialAaguidBase64);
-        foreach (var candidate in allowedAaguids!)
-        {
-            var normalizedCandidate = NormalizeAaguidValue(candidate);
-            if (normalizedCandidate != null && normalizedCandidate == normalizedCredential)
-            {
-                return null;
-            }
-        }
-
-        return "Authenticator is not permitted by AAGUID policy";
+        // OIDC-9: attestation statements (attStmt) are not verified against FIDO MDS, so trusting an
+        // unverified AAGUID from authenticatorData would allow trivial policy bypass. Fail closed.
+        _ = credentialAaguidBase64;
+        return UnsupportedAaguidPolicyError;
     }
 
     private static string? NormalizeAaguidValue(string? value)

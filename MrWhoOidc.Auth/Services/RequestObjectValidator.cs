@@ -3,6 +3,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.IdentityModel.Tokens;
 using MrWhoOidc.Auth.Persistence;
 using MrWhoOidc.Auth.Protocols;
+using MrWhoOidc.Auth.Utils;
 using System.IdentityModel.Tokens.Jwt;
 using System.Security.Claims;
 using Microsoft.Extensions.Options;
@@ -322,8 +323,12 @@ public sealed class RequestObjectValidator : IRequestObjectValidator
         {
             nonce = nonceObjRaw?.ToString();
         }
-        var keyId = !string.IsNullOrEmpty(jti) ? jti : (!string.IsNullOrEmpty(nonce) ? $"nonce:{nonce}" : null);
-        if (!string.IsNullOrEmpty(keyId) && !options.SkipReplayCheck)
+        var keyId = !string.IsNullOrEmpty(jti)
+            ? jti
+            : (!string.IsNullOrEmpty(nonce)
+                ? $"nonce:{nonce}"
+                : $"jws:{CryptoHelper.ComputeSha256Hex(requestJwt)}");
+        if (!options.SkipReplayCheck)
         {
             long? ReadLong2(object? o)
                 => o is null ? null : (o is long l ? l : (long.TryParse(o.ToString(), out var v) ? v : null));

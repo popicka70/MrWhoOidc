@@ -95,6 +95,13 @@ public class IndexModel(
                 {
                     if (!account.TotpEnabled)
                     {
+                        // OIDC-18: require recent authentication for voluntary MFA enrollment (allow server-issued forced enrollment).
+                        if (User.FindFirst("mfa_enrollment_required") is null && !RecentAuthentication.IsRecent(HttpContext))
+                        {
+                            logger.LogWarning("MFA enrollment refused for UserAccount {AccountId}: reauthentication required", account.Id);
+                            return RedirectToPage("/Login", new { ReturnUrl = Request.Path + Request.QueryString });
+                        }
+
                         var secret = totp.GenerateSecretBase32();
                         await userAccountService.EnableMfaAsync(account.Id, secret);
                         Enabled = false;
@@ -117,8 +124,20 @@ public class IndexModel(
 
                     if (!mfaEnabled && !string.IsNullOrWhiteSpace(totpSecret))
                     {
+                        var limiterKey = account.Username;
+                        if (await loginRateLimiter.IsLockedOutAsync(HttpContext, limiterKey, HttpContext.RequestAborted))
+                        {
+                            Enabled = false;
+                            SetupPending = true;
+                            SetProvisioningQr(totpSecret, account.Email ?? account.Username, GetIssuerLabel(), account.TotpAlgorithm);
+                            Message = "Too many failed attempts. Please try again later.";
+                            InfoBanner = "🔐 MFA settings apply to all your organizations.";
+                            return Page();
+                        }
+
                         if (await mfaCodes.VerifyTotpAsync(account.Id, VerificationCode, HttpContext.RequestAborted))
                         {
+                            await loginRateLimiter.ClearAsync(HttpContext, limiterKey, HttpContext.RequestAborted);
                             await userAccountService.ConfirmMfaAsync(account.Id);
                             // H5: rotate the security stamp on MFA enrollment so existing
                             // auth cookies are invalidated on their next request.
@@ -145,6 +164,7 @@ public class IndexModel(
                         }
                         else
                         {
+                            await loginRateLimiter.RegisterFailedAttemptAsync(HttpContext, limiterKey, HttpContext.RequestAborted);
                             Message = "Invalid code.";
                             // Regenerate QR for retry
                             SetupPending = true;

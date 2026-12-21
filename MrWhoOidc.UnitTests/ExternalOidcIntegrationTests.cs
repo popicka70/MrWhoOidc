@@ -187,7 +187,8 @@ public sealed class ExternalOidcIntegrationTests
                     Enabled = true,
                     ConfigJson = JsonSerializer.Serialize(new
                     {
-                        Authority = "http://localhost/ms",
+                        Authority = "http://localhost/ms/common/v2.0",
+                        DiscoveryUrl = "http://localhost/ms/.well-known/openid-configuration",
                         ClientId = "c3",
                         ClientSecret = "s3",
                         ResponseType = "code",
@@ -245,7 +246,7 @@ public sealed class ExternalOidcIntegrationTests
         // Fake upstream #3 - simulates Microsoft Entra discovery issuer template + concrete ID token issuer
         app.MapGet("/ms/.well-known/openid-configuration", (HttpContext ctx) => Results.Json(new
         {
-            issuer = "https://login.microsoftonline.com/{tenantid}/v2.0",
+            issuer = "http://localhost/ms/{tenantid}/v2.0",
             authorization_endpoint = "http://localhost/ms/authorize",
             token_endpoint = "http://localhost/ms/token",
             jwks_uri = "http://localhost/ms/jwks",
@@ -338,7 +339,7 @@ public sealed class ExternalOidcIntegrationTests
         var now = DateTimeOffset.UtcNow;
         var handler = new JwtSecurityTokenHandler();
         var creds = new SigningCredentials(key.Key, SecurityAlgorithms.RsaSha256);
-        var issuer = $"https://login.microsoftonline.com/{tenantId}/v2.0";
+        var issuer = $"http://localhost/ms/{tenantId}/v2.0";
         var token = new JwtSecurityToken(
             issuer: issuer,
             audience: clientId,

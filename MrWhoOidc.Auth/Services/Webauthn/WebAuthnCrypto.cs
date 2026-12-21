@@ -39,7 +39,8 @@ internal static class WebAuthnCrypto
         byte[] expectedChallenge,
         string rpId,
         IReadOnlyCollection<string> expectedOrigins,
-        bool requireUserVerification = false)
+        bool requireUserVerification = false,
+        bool requireVerifiedAttestation = false)
     {
         // Step 1 – verify clientDataJSON
         var clientData = ParseClientData(clientDataJson);
@@ -77,9 +78,11 @@ internal static class WebAuthnCrypto
         if ((flags & 0x40) == 0 || credentialId is null || coseKey is null)
             throw new WebAuthnVerificationException("attestedCredentialData is missing from authenticatorData");
 
-        // Step 7 – attestation statement (we accept all formats; signature checking is
-        //           only meaningful for "direct"/"enterprise" attestation which requires
-        //           a metadata service; for "none" and "packed" self there is nothing extra to verify)
+        // Step 7 – attestation statement verification against FIDO MDS is not implemented in this library.
+        //          Never trust an unverified AAGUID to satisfy ValidateAaguid or AllowedAaguids policy.
+        if (requireVerifiedAttestation)
+            throw new WebAuthnVerificationException(
+                "AAGUID attestation policy cannot be enforced because attestation statement verification against FIDO MDS is not supported.");
         _ = fmt; // recorded in the credential for audit purposes
 
         var combinedTransports = transports is { Length: > 0 } ? string.Join(",", transports) : null;
@@ -186,7 +189,7 @@ internal static class WebAuthnCrypto
                     authData = reader.ReadByteString();
                     break;
                 case "attStmt":
-                    reader.SkipValue(); // not verifying attStmt signature in this implementation
+                    reader.SkipValue(); // attStmt is not cryptographically verified; AAGUID policy enforcement fails closed (OIDC-9)
                     break;
                 default:
                     reader.SkipValue();

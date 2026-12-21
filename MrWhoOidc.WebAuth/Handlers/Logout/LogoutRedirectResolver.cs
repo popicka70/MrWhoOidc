@@ -23,6 +23,7 @@ public sealed class LogoutRedirectResolver(
         }
 
         var record = await db.LogoutRedirectReferences
+            .AsNoTracking()
             .FirstOrDefaultAsync(r => r.Id == refId, cancellationToken)
             .ConfigureAwait(false);
 
@@ -31,13 +32,45 @@ public sealed class LogoutRedirectResolver(
             return Results.BadRequest();
         }
 
-        if (record.ExpiresAt < DateTimeOffset.UtcNow || record.Used)
+        var now = DateTimeOffset.UtcNow;
+        if (record.ExpiresAt < now || record.Used)
         {
             return Results.BadRequest();
         }
 
-        record.Used = true;
-        await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        // OIDC-18: consume the logout redirect reference atomically so concurrent requests cannot reuse it.
+        int updated;
+        if (db.Database.IsInMemory())
+        {
+            var tracked = await db.LogoutRedirectReferences
+                .FirstOrDefaultAsync(r => r.Id == refId && !r.Used && r.ExpiresAt >= now, cancellationToken)
+                .ConfigureAwait(false);
+            if (tracked is null)
+            {
+                return Results.BadRequest();
+            }
+            tracked.Used = true;
+            await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+            updated = 1;
+        }
+        else
+        {
+            var isSqlite = string.Equals(db.Database.ProviderName, "Microsoft.EntityFrameworkCore.Sqlite", StringComparison.Ordinal);
+            var query = db.LogoutRedirectReferences.Where(r => r.Id == refId && !r.Used);
+            if (!isSqlite)
+            {
+                query = query.Where(r => r.ExpiresAt >= now);
+            }
+
+            updated = await query
+                .ExecuteUpdateAsync(s => s.SetProperty(r => r.Used, true), cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        if (updated == 0)
+        {
+            return Results.BadRequest();
+        }
 
         var dest = record.RedirectUri;
 

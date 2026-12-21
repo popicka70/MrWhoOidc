@@ -149,20 +149,15 @@ public sealed class ClientAuthenticationService(
 
     private bool ShouldCheckMtls(ClientCredentialInput input, Client client)
     {
-        if (input.Usage == ClientAuthenticationUsage.TokenEndpoint)
-        {
-            return true;
-        }
-        if (input.Usage is ClientAuthenticationUsage.Introspection or ClientAuthenticationUsage.Revocation)
-        {
-            return true;
-        }
-        return false;
+        return input.Usage is ClientAuthenticationUsage.TokenEndpoint
+            or ClientAuthenticationUsage.Introspection
+            or ClientAuthenticationUsage.Revocation
+            or ClientAuthenticationUsage.Other;
     }
 
     private string[]? GetAllowedMtlsThumbprints(ClientCredentialInput input, Client client)
     {
-        if (input.Usage == ClientAuthenticationUsage.TokenEndpoint)
+        if (input.Usage is ClientAuthenticationUsage.TokenEndpoint or ClientAuthenticationUsage.Other)
         {
             if (!string.IsNullOrWhiteSpace(client.M2MMtlsThumbprintsJson))
             {

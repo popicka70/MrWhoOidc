@@ -43,6 +43,7 @@ public sealed class QrLoginHandler : IQrLoginHandler
     private readonly ILoginContinuationStore _continuationStore;
     private readonly IUserClientAssignmentService _userAssignments;
     private readonly IConsentProcessor _consentProcessor;
+    private readonly IAuthorizationMetadataService? _metadataService;
 
     public QrLoginHandler(
         IQrLoginService qrService,
@@ -54,7 +55,8 @@ public sealed class QrLoginHandler : IQrLoginHandler
         IOptions<QrLoginOptions> options,
         ILoginContinuationStore continuationStore,
         IUserClientAssignmentService userAssignments,
-        IConsentProcessor consentProcessor)
+        IConsentProcessor consentProcessor,
+        IAuthorizationMetadataService? metadataService = null)
     {
         _qrService = qrService;
         _qrCodeGenerator = qrCodeGenerator;
@@ -66,6 +68,7 @@ public sealed class QrLoginHandler : IQrLoginHandler
         _continuationStore = continuationStore;
         _userAssignments = userAssignments;
         _consentProcessor = consentProcessor;
+        _metadataService = metadataService;
     }
 
     public async Task<IResult> InitiateAsync(HttpContext http)
@@ -408,7 +411,11 @@ public sealed class QrLoginHandler : IQrLoginHandler
                 // The desktop browser will sign in the user directly via cookie
                 _logger.LogInformation("QR confirm: platform QR login for user {UserId}", userId);
 
-                await _qrService.UpdateStatusAsync(sessionToken, QrSessionStatus.Authenticated, userId, authCode: null);
+                if (!await _qrService.UpdateStatusAsync(sessionToken, QrSessionStatus.Authenticated, userId, authCode: null))
+                {
+                    _logger.LogWarning("QR confirm rejected: session state changed concurrently for client {ClientId}", session.ClientId);
+                    return Results.Json(new { success = false, message = "This QR login request is no longer active." }, statusCode: 409);
+                }
 
                 _logger.LogInformation("QR platform login confirmed: user {UserId}", userId);
 
@@ -477,10 +484,20 @@ public sealed class QrLoginHandler : IQrLoginHandler
                 return Results.Json(new { success = false, message = result.error ?? "Failed to generate code" }, statusCode: 500);
             }
 
+            // OIDC-16: populate auth_time, idp, acr, amr, mapped claims, and OP sid on the issued QR auth code.
+            if (_metadataService is not null)
+            {
+                await _metadataService.PopulateMetadataAsync(http, result.code, http.RequestAborted);
+            }
+
             _logger.LogInformation("QR confirm: auth code generated, updating session status...");
 
             // Update session
-            await _qrService.UpdateStatusAsync(sessionToken, QrSessionStatus.Authenticated, userId, result.code);
+            if (!await _qrService.UpdateStatusAsync(sessionToken, QrSessionStatus.Authenticated, userId, result.code))
+            {
+                _logger.LogWarning("QR confirm rejected: session state changed concurrently for client {ClientId}", session.ClientId);
+                return Results.Json(new { success = false, message = "This QR login request is no longer active." }, statusCode: 409);
+            }
 
             _logger.LogInformation("QR login confirmed: user {UserId} for client {ClientId}",
                 userId, session.ClientId);
