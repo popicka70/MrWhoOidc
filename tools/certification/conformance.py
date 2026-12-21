@@ -85,8 +85,27 @@ class RetryTransport(httpx.AsyncHTTPTransport):
             raise last_exception
         return resp
 
+SAFE_EXPORT_FILENAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]*$')
+
+
+def resolve_safe_export_path(output_dir, disposition):
+    """Extract and validate an export filename from Content-Disposition so it stays inside output_dir."""
+    match = re.search(r'filename="([^"]+)"', disposition or '')
+    if not match:
+        return None
+    raw_name = match.group(1)
+    safe_name = os.path.basename(raw_name.replace('\\', '/'))
+    if not safe_name or safe_name in ('.', '..') or not SAFE_EXPORT_FILENAME_RE.match(safe_name):
+        raise ValueError("Unsafe export filename in Content-Disposition: {!r}".format(raw_name))
+    base_dir = os.path.realpath(output_dir)
+    resolved = os.path.realpath(os.path.join(base_dir, safe_name))
+    if os.path.commonpath([base_dir, resolved]) != base_dir or resolved == base_dir:
+        raise ValueError("Export path escapes output directory: {!r}".format(raw_name))
+    return resolved
+
+
 class Conformance(object):
-    def __init__(self, api_url_base, api_token, verify_ssl):
+    def __init__(self, api_url_base, api_token, verify_ssl=True):
         if not api_url_base.endswith('/'):
             api_url_base += "/"
         self.api_url_base = api_url_base
@@ -125,13 +144,11 @@ class Conformance(object):
                         raise Exception("{} HTTP {} content-type={} body[:500]={!r}".format(
                             kind, response.status_code, content_type, body[:500]))
                     disposition = response.headers.get('content-disposition', '')
-                    match = re.findall("filename=\"(.+)\"", disposition)
-                    if not match:
+                    full_path = resolve_safe_export_path(path, disposition)
+                    if full_path is None:
                         body = await response.aread()
                         raise Exception("{} missing filename in content-disposition={!r} content-type={} body[:200]={!r}".format(
                             kind, disposition, content_type, body[:200]))
-                    local_filename = match[0]
-                    full_path = os.path.join(path, local_filename)
                     with open(full_path, 'wb') as f:
                         async for chunk in response.aiter_bytes():
                             f.write(chunk)
@@ -200,9 +217,10 @@ class Conformance(object):
                 if response.status_code != 200:
                     raise Exception("certificationpackage failed - HTTP {:d} {}".format(response.status_code, response.content))
 
-                d = response.headers['content-disposition']
-                local_filename = re.findall('filename="(.+)"', d)[0]
-                full_path = os.path.join(output_zip_directory, local_filename)
+                d = response.headers.get('content-disposition', '')
+                full_path = resolve_safe_export_path(output_zip_directory, d)
+                if full_path is None:
+                    raise Exception("certificationpackage missing filename in content-disposition={!r}".format(d))
                 with open(full_path, 'wb') as f:
                     for chunk in response.iter_bytes():
                         f.write(chunk)

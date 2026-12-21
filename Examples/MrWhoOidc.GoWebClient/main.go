@@ -169,8 +169,6 @@ func main() {
 	pkceEnabled := true
 	if cfg.UsePKCE != nil {
 		pkceEnabled = *cfg.UsePKCE
-	} else if cfg.ClientSecret != "" {
-		pkceEnabled = false
 	}
 
 	application := &app{
@@ -209,7 +207,15 @@ func main() {
 	})
 
 	logger.Info("starting Go web client", slog.String("listen_addr", cfg.ListenAddr), slog.String("issuer", cfg.Issuer))
-	if err := http.ListenAndServe(cfg.ListenAddr, mux); err != nil {
+	server := &http.Server{
+		Addr:              cfg.ListenAddr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	if err := server.ListenAndServe(); err != nil {
 		logger.Error("server exited", slog.Any("error", err))
 		os.Exit(1)
 	}
@@ -273,26 +279,38 @@ func (a *app) wrapSession(next func(http.ResponseWriter, *http.Request, string, 
 	}
 }
 
+func (a *app) isSecureRequest(r *http.Request) bool {
+	return r.TLS != nil || strings.HasPrefix(strings.ToLower(a.cfg.RedirectURL), "https://")
+}
+
+func (a *app) setSessionCookie(w http.ResponseWriter, r *http.Request, sessionID string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    sessionID,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   a.isSecureRequest(r),
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
 func (a *app) getOrCreateSession(w http.ResponseWriter, r *http.Request) (string, *sessionData) {
 	cookie, err := r.Cookie(sessionCookieName)
 	if err != nil || cookie.Value == "" {
 		sessionID := uuid.NewString()
 		session := &sessionData{}
 		a.sessionStore.set(sessionID, session)
-		http.SetCookie(w, &http.Cookie{
-			Name:     sessionCookieName,
-			Value:    sessionID,
-			Path:     "/",
-			HttpOnly: true,
-			SameSite: http.SameSiteLaxMode,
-		})
+		a.setSessionCookie(w, r, sessionID)
 		return sessionID, session
 	}
 
 	session := a.sessionStore.get(cookie.Value)
 	if session == nil {
+		sessionID := uuid.NewString()
 		session = &sessionData{}
-		a.sessionStore.set(cookie.Value, session)
+		a.sessionStore.set(sessionID, session)
+		a.setSessionCookie(w, r, sessionID)
+		return sessionID, session
 	}
 	return cookie.Value, session
 }
@@ -432,10 +450,24 @@ func (a *app) handleLogin(w http.ResponseWriter, r *http.Request, sessionID stri
 func (a *app) handleCallback(w http.ResponseWriter, r *http.Request, sessionID string, session *sessionData) {
 	if errParam := r.URL.Query().Get("error"); errParam != "" {
 		description := r.URL.Query().Get("error_description")
+		session.mu.Lock()
+		session.State = ""
+		session.Nonce = ""
+		session.CodeVerifier = ""
+		session.mu.Unlock()
 		a.failSession(session, fmt.Errorf("authorization server returned %s: %s", errParam, description))
 		http.Redirect(w, r, "/", http.StatusFound)
 		return
 	}
+
+	session.mu.Lock()
+	expectedState := session.State
+	expectedNonce := session.Nonce
+	codeVerifier := session.CodeVerifier
+	session.State = ""
+	session.Nonce = ""
+	session.CodeVerifier = ""
+	session.mu.Unlock()
 
 	state := r.URL.Query().Get("state")
 	code := r.URL.Query().Get("code")
@@ -444,11 +476,6 @@ func (a *app) handleCallback(w http.ResponseWriter, r *http.Request, sessionID s
 		http.Redirect(w, r, "/", http.StatusFound)
 		return
 	}
-
-	session.mu.RLock()
-	expectedState := session.State
-	codeVerifier := session.CodeVerifier
-	session.mu.RUnlock()
 
 	if expectedState == "" || state != expectedState {
 		a.failSession(session, errors.New("state mismatch"))
@@ -477,10 +504,7 @@ func (a *app) handleCallback(w http.ResponseWriter, r *http.Request, sessionID s
 		return
 	}
 
-	session.mu.RLock()
-	expectedNonce := session.Nonce
-	session.mu.RUnlock()
-	if expectedNonce != "" && idToken.Nonce != expectedNonce {
+	if expectedNonce == "" || idToken.Nonce != expectedNonce {
 		a.failSession(session, errors.New("nonce mismatch"))
 		http.Redirect(w, r, "/", http.StatusFound)
 		return
@@ -498,29 +522,39 @@ func (a *app) handleCallback(w http.ResponseWriter, r *http.Request, sessionID s
 		a.logger.Warn("user info fetch failed", slog.Any("error", err))
 	}
 
-	session.mu.Lock()
-	session.State = ""
-	session.Nonce = ""
-	session.CodeVerifier = ""
-	session.AccessToken = token.AccessToken
-	session.RefreshToken = token.RefreshToken
-	session.TokenExpiry = token.Expiry
-	session.RawIDToken = rawIDToken
-	session.IDTokenClaims = idTokenClaims
-	if userInfo != nil {
-		session.UserInfo = userInfo
+	// Regenerate the session ID upon authentication to prevent session fixation.
+	newSessionID := uuid.NewString()
+	newSession := &sessionData{
+		AccessToken:   token.AccessToken,
+		RefreshToken:  token.RefreshToken,
+		TokenExpiry:   token.Expiry,
+		RawIDToken:    rawIDToken,
+		IDTokenClaims: idTokenClaims,
+		UserInfo:      userInfo,
 	}
-	session.LastError = ""
-	session.APIToken = ""
-	session.APITokenExpiry = time.Time{}
-	session.mu.Unlock()
+	a.sessionStore.delete(sessionID)
+	a.sessionStore.set(newSessionID, newSession)
+	a.setSessionCookie(w, r, newSessionID)
 
 	http.Redirect(w, r, "/", http.StatusFound)
 }
 
 func (a *app) handleLogout(w http.ResponseWriter, r *http.Request, sessionID string, session *sessionData) {
-	a.sessionStore.set(sessionID, &sessionData{})
-	a.logger.Info("session cleared", slog.String("session_id", sessionID))
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	a.sessionStore.delete(sessionID)
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   a.isSecureRequest(r),
+		SameSite: http.SameSiteLaxMode,
+	})
+	a.logger.Info("session cleared")
 	http.Redirect(w, r, "/", http.StatusFound)
 }
 
@@ -763,7 +797,9 @@ const homeTemplate = `{{define "home"}}
     </div>
     <nav>
         <a class="button" href="/login">Sign in</a>
-        <a class="button secondary" href="/logout">Clear session</a>
+        <form action="/logout" method="post" style="display:inline;">
+            <button type="submit" class="button secondary">Clear session</button>
+        </form>
     </nav>
 </header>
 

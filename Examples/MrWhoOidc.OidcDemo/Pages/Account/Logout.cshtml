@@ -5,6 +5,10 @@
 }
 
 <section class="logout-page">
-    <h1>Signing out...</h1>
-    <p>You are being signed out of the application.</p>
+    <h1>Sign out</h1>
+    <p>Confirm that you want to sign out of the application.</p>
+    <form method="post">
+        <button type="submit" class="btn btn-primary">Sign out</button>
+        <a asp-page="/Index" class="btn btn-secondary">Cancel</a>
+    </form>
 </section>

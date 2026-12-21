@@ -16,9 +16,11 @@ const portalConfig = {
     redirectUri: `${window.location.origin}/portal-callback.html`,
     postLogoutRedirectUri: `${window.location.origin}/portal-signed-out.html`,
     licensingApiBaseUrl: `${window.location.origin}/licensing`,
-    scope: 'openid profile email offline_access',
+    scope: 'openid profile email',
     storageKey: 'mrwho.portal.session',
     pkceKey: 'mrwho.portal.pkce',
+    pkceTtlMs: 10 * 60 * 1000,
+    idTokenClockSkewMs: 60 * 1000,
     sessionExpirySkewMs: 5000,
     sessionExpiredMessage: 'Your portal session expired. Sign in again to continue.'
 };
@@ -208,13 +210,59 @@ function loadSession() {
 }
 
 function parseJwt(token) {
-    const [, payload] = token.split('.');
-    if (!payload) {
+    if (typeof token !== 'string') {
         return null;
     }
 
-    const decoded = atob(payload.replace(/-/g, '+').replace(/_/g, '/'));
-    return JSON.parse(decoded);
+    const parts = token.split('.');
+    if (parts.length !== 3 || !parts[1]) {
+        return null;
+    }
+
+    let base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    while (base64.length % 4 !== 0) {
+        base64 += '=';
+    }
+
+    try {
+        const decoded = atob(base64);
+        return JSON.parse(decoded);
+    } catch {
+        return null;
+    }
+}
+
+function validateIdTokenClaims(idClaims, expectedNonce) {
+    if (!idClaims || typeof idClaims !== 'object') {
+        throw new Error('Missing or malformed ID token.');
+    }
+
+    if (idClaims.iss !== portalConfig.authority) {
+        throw new Error('ID token issuer validation failed.');
+    }
+
+    const aud = idClaims.aud;
+    const audienceValid = aud === portalConfig.clientId
+        || (Array.isArray(aud) && aud.includes(portalConfig.clientId));
+    if (!audienceValid) {
+        throw new Error('ID token audience validation failed.');
+    }
+
+    if (Array.isArray(aud) && aud.length > 1 && idClaims.azp !== portalConfig.clientId) {
+        throw new Error('ID token authorized party validation failed.');
+    }
+
+    if (!Number.isFinite(idClaims.exp) || (idClaims.exp * 1000) <= (Date.now() - portalConfig.idTokenClockSkewMs)) {
+        throw new Error('ID token is expired or missing exp claim.');
+    }
+
+    if (!expectedNonce || idClaims.nonce !== expectedNonce) {
+        throw new Error('ID token nonce validation failed.');
+    }
+
+    if (typeof idClaims.sub !== 'string' || !idClaims.sub) {
+        throw new Error('ID token is missing sub claim.');
+    }
 }
 
 async function fetchJson(url, options = {}) {
@@ -389,8 +437,13 @@ async function finishLogin() {
     }
 
     const pkce = getPkce();
-    if (!pkce || pkce.state !== state) {
+    sessionStorage.removeItem(portalConfig.pkceKey);
+    if (!pkce || pkce.state !== state || typeof pkce.verifier !== 'string' || !pkce.verifier || typeof pkce.nonce !== 'string' || !pkce.nonce) {
         throw new Error('OIDC state validation failed.');
+    }
+
+    if (!Number.isFinite(pkce.createdAt) || Date.now() < pkce.createdAt || (Date.now() - pkce.createdAt) > portalConfig.pkceTtlMs) {
+        throw new Error('OIDC login request expired. Please sign in again.');
     }
 
     const metadata = await getOidcMetadata();
@@ -418,12 +471,13 @@ async function finishLogin() {
         }
     }
 
-    if (!response.ok) {
-        throw new Error(tokenResponse.error_description || tokenResponse.error || 'Token exchange failed.');
+    if (!response.ok || !tokenResponse) {
+        throw new Error(tokenResponse?.error_description || tokenResponse?.error || 'Token exchange failed.');
     }
 
+    const idClaims = parseJwt(tokenResponse.id_token);
+    validateIdTokenClaims(idClaims, pkce.nonce);
     const accessClaims = parseJwt(tokenResponse.access_token) || {};
-    const idClaims = tokenResponse.id_token ? (parseJwt(tokenResponse.id_token) || {}) : {};
     let userInfoClaims = {};
 
     if (metadata.userinfo_endpoint && tokenResponse.access_token) {
@@ -449,12 +503,10 @@ async function finishLogin() {
     saveSession({
         accessToken: tokenResponse.access_token,
         idToken: tokenResponse.id_token,
-        refreshToken: tokenResponse.refresh_token,
         expiresAt: Date.now() + (tokenResponse.expires_in * 1000),
         claims
     });
 
-    sessionStorage.removeItem(portalConfig.pkceKey);
     window.location.replace('/portal.html');
 }
 
@@ -619,7 +671,7 @@ function renderPayments(payments) {
 
     body.innerHTML = payments.map(payment => `
         <tr>
-            <td>${shortId(payment.licenseChangeRequestId)}</td>
+            <td>${escapeHtml(shortId(payment.licenseChangeRequestId))}</td>
             <td>${escapeHtml(formatProduct(payment.productKey))}</td>
             <td>${escapeHtml(`${payment.amount} ${payment.currency}`)}</td>
             <td>${renderStatusBadge(payment.status)}</td>

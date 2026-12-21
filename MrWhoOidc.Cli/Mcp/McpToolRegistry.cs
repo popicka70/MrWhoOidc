@@ -337,10 +337,10 @@ public sealed class McpToolRegistry
                     // The CLI's URL-safety rules apply here too: the model may ask for any URL, so a plain http
                     // host (or a non-absolute one) is refused before the request is made.
                     CliServerConnection.EnsureSecureServerUrl(serverUrl);
+                    var discoveryUri = CliServerConnection.BuildDiscoveryUri(serverUrl, config.Profiles.Values.Select(p => p.ServerUrl));
 
-                    var discoveryUrl = serverUrl.TrimEnd('/') + "/.well-known/openid-configuration";
                     using var http = CliServerConnection.CreateHttpClient(serverUrl);
-                    var json = await http.GetStringAsync(discoveryUrl, ct);
+                    var json = await http.GetStringAsync(discoveryUri, ct);
                     var doc = JsonSerializer.Deserialize<JsonElement>(json);
                     return Json(doc);
                 }
@@ -427,12 +427,27 @@ public sealed class McpToolRegistry
                 {
                     var id = GetString(args, "id");
                     if (string.IsNullOrWhiteSpace(id)) return Error("'id' is required.");
+                    if (!Guid.TryParse(id, out var clientGuid)) return Error("'id' must be a valid GUID.");
                     var config = await CliConfig.LoadAsync(ct);
                     var connection = CliServerConnection.ResolveAuthenticatedConnectionOrThrow(
                         config, profileName: GetString(args, "profile").NullIfEmpty());
-                    var client = await CliAdminApiClient.GetAsync<JsonElement?>(config, connection, $"admin/api/clients/{id}", ct);
+                    var client = await CliAdminApiClient.GetAsync<JsonElement?>(config, connection, $"admin/api/clients/{clientGuid:D}", ct);
                     if (client is null) return Text("Client not found.");
-                    return Json(client);
+                    var (redacted, secretFile) = await RedactSecretsToFileAsync(
+                        client.Value,
+                        ["initialSecret", "secret", "secretValue", "clientSecret", "clientSecretHash", "secretHash"],
+                        $"client-{clientGuid:D}-secret",
+                        ct);
+                    if (secretFile is not null)
+                    {
+                        return Json(new
+                        {
+                            client = redacted,
+                            secretFile,
+                            hint = $"Sensitive client secret fields were written to {secretFile} (owner-only) and redacted from this response."
+                        });
+                    }
+                    return Json(redacted ?? new JsonObject());
                 }
                 catch (Exception ex) { return Error(ex.Message); }
             }
@@ -481,6 +496,7 @@ public sealed class McpToolRegistry
                     if (string.IsNullOrWhiteSpace(clientId)) return Error("'clientId' is required.");
                     if (string.IsNullOrWhiteSpace(clientName)) return Error("'clientName' is required.");
                     if (string.IsNullOrWhiteSpace(realmId)) return Error("'realmId' is required.");
+                    if (!Guid.TryParse(realmId, out var realmGuid)) return Error("'realmId' must be a valid GUID.");
 
                     var config = await CliConfig.LoadAsync(ct);
                     var connection = CliServerConnection.ResolveAuthenticatedConnectionOrThrow(
@@ -498,7 +514,7 @@ public sealed class McpToolRegistry
                     {
                         clientId,
                         clientName,
-                        realmId = Guid.Parse(realmId),
+                        realmId = realmGuid,
                         requirePkce,
                         requireConsent,
                         scope,
@@ -546,16 +562,24 @@ public sealed class McpToolRegistry
                         config, profileName: GetString(args, "profile").NullIfEmpty());
 
                     // Gather data the same way ClientValidateCommand does
-                    var client = await CliAdminApiClient.GetAsync<JsonElement?>(config, connection, $"admin/api/clients/{id}", ct);
+                    var client = await CliAdminApiClient.GetAsync<JsonElement?>(config, connection, $"admin/api/clients/{clientGuid:D}", ct);
                     if (client is null) return Text("Client not found.");
 
-                    var secretsRaw = await CliAdminApiClient.GetAsync<JsonElement?>(config, connection, $"admin/api/clients/{id}/secrets", ct);
-                    var scopesRaw = await CliAdminApiClient.GetAsync<JsonElement?>(config, connection, $"admin/api/clients/{id}/scopes", ct);
+                    var secretsRaw = await CliAdminApiClient.GetAsync<JsonElement?>(config, connection, $"admin/api/clients/{clientGuid:D}/secrets", ct);
+                    var scopesRaw = await CliAdminApiClient.GetAsync<JsonElement?>(config, connection, $"admin/api/clients/{clientGuid:D}/scopes", ct);
+
+                    string[] secretFields = ["initialSecret", "secret", "secretValue", "clientSecret", "clientSecretHash", "secretHash"];
+                    var (redactedClient, _) = await RedactSecretsToFileAsync(client.Value, secretFields, $"client-{clientGuid:D}-validate", ct);
+                    JsonNode? redactedSecrets = null;
+                    if (secretsRaw.HasValue)
+                    {
+                        (redactedSecrets, _) = await RedactSecretsToFileAsync(secretsRaw.Value, secretFields, $"client-{clientGuid:D}-secrets", ct);
+                    }
 
                     return Json(new
                     {
-                        client,
-                        secrets = secretsRaw,
+                        client = redactedClient,
+                        secrets = redactedSecrets,
                         scopes = scopesRaw,
                         hint = "Review the above data. Common issues: no active secrets (client_credentials flow fails), no redirect URIs (authorization_code flow fails), scopes not assigned."
                     });

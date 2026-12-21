@@ -11,40 +11,45 @@
 set -eu
 
 if [ -n "${DEV_PFX_TRUST_SOURCE:-}" ] && [ -f "${DEV_PFX_TRUST_SOURCE}" ]; then
-  trust_dir=$(mktemp -d "${TMPDIR:-/tmp}/mrwhooidc-dev-trust.XXXXXX")
-  cert_tmp="${trust_dir}/dev-ca.pem"
-  if ! openssl pkcs12 \
-    -legacy \
-    -in "${DEV_PFX_TRUST_SOURCE}" \
-    -cacerts \
-    -chain \
-    -nokeys \
-    -nodes \
-    -out "${cert_tmp}" \
-    -passin "pass:${DEV_PFX_TRUST_PASSWORD:-changeit}" >/dev/null 2>&1 || [ ! -s "${cert_tmp}" ]; then
-    openssl pkcs12 \
+  if [ -z "${DEV_PFX_TRUST_PASSWORD:-}" ]; then
+    echo "run-dotnet-with-dev-cert: DEV_PFX_TRUST_PASSWORD is not set; dev CA not trusted" >&2
+  else
+    trust_dir=$(mktemp -d "${TMPDIR:-/tmp}/mrwhooidc-dev-trust.XXXXXX")
+    cert_tmp="${trust_dir}/dev-ca.pem"
+    export DEV_PFX_TRUST_PASSWORD
+    if ! openssl pkcs12 \
       -legacy \
       -in "${DEV_PFX_TRUST_SOURCE}" \
-      -clcerts \
+      -cacerts \
+      -chain \
       -nokeys \
       -nodes \
       -out "${cert_tmp}" \
-      -passin "pass:${DEV_PFX_TRUST_PASSWORD:-changeit}" >/dev/null 2>&1 || true
-  fi
-
-  if [ -s "${cert_tmp}" ]; then
-    system_bundle="${SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}"
-    bundle="${trust_dir}/ca-bundle.crt"
-    if [ -f "${system_bundle}" ]; then
-      cat "${system_bundle}" "${cert_tmp}" > "${bundle}"
-    else
-      cp "${cert_tmp}" "${bundle}"
+      -passin env:DEV_PFX_TRUST_PASSWORD >/dev/null 2>&1 || [ ! -s "${cert_tmp}" ]; then
+      openssl pkcs12 \
+        -legacy \
+        -in "${DEV_PFX_TRUST_SOURCE}" \
+        -clcerts \
+        -nokeys \
+        -nodes \
+        -out "${cert_tmp}" \
+        -passin env:DEV_PFX_TRUST_PASSWORD >/dev/null 2>&1 || true
     fi
-    export SSL_CERT_FILE="${bundle}"
-  else
-    echo "run-dotnet-with-dev-cert: could not read a certificate from ${DEV_PFX_TRUST_SOURCE}; dev CA not trusted" >&2
+
+    if [ -s "${cert_tmp}" ]; then
+      system_bundle="${SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}"
+      bundle="${trust_dir}/ca-bundle.crt"
+      if [ -f "${system_bundle}" ]; then
+        cat "${system_bundle}" "${cert_tmp}" > "${bundle}"
+      else
+        cp "${cert_tmp}" "${bundle}"
+      fi
+      export SSL_CERT_FILE="${bundle}"
+    else
+      echo "run-dotnet-with-dev-cert: could not read a certificate from ${DEV_PFX_TRUST_SOURCE}; dev CA not trusted" >&2
+    fi
+    rm -f "${cert_tmp}"
   fi
-  rm -f "${cert_tmp}"
 fi
 
 exec dotnet "$@"

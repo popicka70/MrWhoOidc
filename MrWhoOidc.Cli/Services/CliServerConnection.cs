@@ -170,7 +170,12 @@ public static class CliServerConnection
 
     internal static HttpClientHandler CreateHttpHandler(string server)
     {
-        var handler = new HttpClientHandler();
+        var handler = new HttpClientHandler
+        {
+            // Never auto-follow redirects: loopback --insecure TLS bypass must not propagate to redirect hops,
+            // and 307/308 must not re-POST credentials to another origin.
+            AllowAutoRedirect = false
+        };
 
         if (ShouldSkipTlsValidation(server))
         {
@@ -208,6 +213,7 @@ public static class CliServerConnection
 
     public static HttpClient CreateAuthenticatedHttpClient(AuthenticatedConnection connection, string accessToken)
     {
+        EnsureSecureServerUrl(connection.ServerUrl);
         var httpClient = CreateHttpClient(connection.ServerUrl);
         httpClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
         return httpClient;
@@ -223,16 +229,68 @@ public static class CliServerConnection
             throw new InvalidOperationException($"'{server}' is not an absolute URL.");
         }
 
+        if (!string.IsNullOrEmpty(uri.UserInfo))
+        {
+            throw new InvalidOperationException($"Refusing to use '{server}': server URLs must not contain embedded credentials.");
+        }
+
         if (uri.Scheme != Uri.UriSchemeHttps && !(uri.Scheme == Uri.UriSchemeHttp && IsLoopbackHost(uri.Host)))
         {
             throw new InvalidOperationException($"Refusing to use '{server}': tokens are only sent over https (plain http is allowed for localhost only).");
         }
     }
 
-    private static void EnsureSameOrigin(string server, string endpoint, string name)
+    /// <summary>
+    /// Builds the OIDC discovery URI safely using <see cref="UriBuilder"/>, rejecting query strings,
+    /// fragments (including empty '#'), and embedded credentials. When <paramref name="allowedServerUrls"/>
+    /// is provided, the requested origin must match at least one saved profile origin.
+    /// </summary>
+    internal static Uri BuildDiscoveryUri(string serverUrl, IEnumerable<string?>? allowedServerUrls = null)
+    {
+        EnsureSecureServerUrl(serverUrl);
+
+        if (serverUrl.Contains('?', StringComparison.Ordinal) || serverUrl.Contains('#', StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException($"Refusing to use '{serverUrl}': server URL must not contain a query string or fragment.");
+        }
+
+        var uri = new Uri(serverUrl, UriKind.Absolute);
+        if (!string.IsNullOrEmpty(uri.UserInfo) || !string.IsNullOrEmpty(uri.Query) || !string.IsNullOrEmpty(uri.Fragment))
+        {
+            throw new InvalidOperationException($"Refusing to use '{serverUrl}': server URL must not contain credentials, query parameters, or fragments.");
+        }
+
+        if (allowedServerUrls is not null)
+        {
+            var requestedOrigin = uri.GetLeftPart(UriPartial.Authority);
+            var isAllowed = allowedServerUrls.Any(saved =>
+                !string.IsNullOrWhiteSpace(saved)
+                && Uri.TryCreate(saved, UriKind.Absolute, out var savedUri)
+                && string.Equals(savedUri.GetLeftPart(UriPartial.Authority), requestedOrigin, StringComparison.OrdinalIgnoreCase));
+
+            if (!isAllowed)
+            {
+                throw new InvalidOperationException(
+                    $"Refusing discovery for '{serverUrl}': its origin is not configured in any saved CLI profile. Log in first with 'mrwho-cli login --server {requestedOrigin}/t/<tenant>'.");
+            }
+        }
+
+        var basePath = uri.AbsolutePath.TrimEnd('/');
+        var builder = new UriBuilder(uri)
+        {
+            Path = $"{basePath}/.well-known/openid-configuration",
+            Query = string.Empty,
+            Fragment = string.Empty
+        };
+
+        return builder.Uri;
+    }
+
+    internal static void EnsureSameOrigin(string server, string endpoint, string name)
     {
         if (!Uri.TryCreate(server, UriKind.Absolute, out var serverUri)
             || !Uri.TryCreate(endpoint, UriKind.Absolute, out var endpointUri)
+            || !string.IsNullOrEmpty(endpointUri.UserInfo)
             || !string.Equals(serverUri.GetLeftPart(UriPartial.Authority), endpointUri.GetLeftPart(UriPartial.Authority), StringComparison.OrdinalIgnoreCase))
         {
             throw new InvalidOperationException($"The discovered {name} '{endpoint}' is not on the server '{server}'; refusing to send credentials there.");
@@ -241,13 +299,12 @@ public static class CliServerConnection
 
     public static async Task<DiscoveryDocument> FetchDiscoveryAsync(HttpClient httpClient, string server)
     {
-        EnsureSecureServerUrl(server);
-        var discoveryUrl = $"{server}/.well-known/openid-configuration";
-        var discovery = await httpClient.GetFromJsonAsync<DiscoveryDocument>(discoveryUrl).ConfigureAwait(false);
+        var discoveryUri = BuildDiscoveryUri(server);
+        var discovery = await httpClient.GetFromJsonAsync<DiscoveryDocument>(discoveryUri).ConfigureAwait(false);
 
         if (discovery is null)
         {
-            throw new InvalidOperationException($"Discovery document was empty at {discoveryUrl}");
+            throw new InvalidOperationException($"Discovery document was empty at {discoveryUri}");
         }
 
         if (string.IsNullOrWhiteSpace(discovery.TokenEndpoint))
@@ -260,10 +317,14 @@ public static class CliServerConnection
             discovery.DeviceAuthorizationEndpoint = $"{server}/device/authorize";
         }
 
-        // The refresh token and device code are posted to these endpoints; a tampered discovery document must not
-        // redirect them to another host.
+        // The refresh token, device code, and revocation token are posted to these endpoints; a tampered
+        // discovery document must not redirect them to another host.
         EnsureSameOrigin(server, discovery.TokenEndpoint, "token_endpoint");
         EnsureSameOrigin(server, discovery.DeviceAuthorizationEndpoint, "device_authorization_endpoint");
+        if (!string.IsNullOrWhiteSpace(discovery.RevocationEndpoint))
+        {
+            EnsureSameOrigin(server, discovery.RevocationEndpoint, "revocation_endpoint");
+        }
 
         return discovery;
     }

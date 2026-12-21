@@ -8,17 +8,17 @@ namespace MrWhoOidc.OidcDemo.Pages.Account;
 
 public class LogoutModel : PageModel
 {
-    public async Task<IActionResult> OnGetAsync()
+    public IActionResult OnGet()
     {
-        // Sign out of the cookie and OIDC authentication schemes
-        await HttpContext.SignOutAsync(CookieAuthenticationDefaults.AuthenticationScheme);
-        await HttpContext.SignOutAsync(OpenIdConnectDefaults.AuthenticationScheme);
-
-        return RedirectToPage("/Index");
+        return Page();
     }
 
     public async Task<IActionResult> OnPostAsync()
     {
-        return await OnGetAsync();
+        // Sign out of the cookie and OIDC authentication schemes only via antiforgery-protected POST.
+        await HttpContext.SignOutAsync(CookieAuthenticationDefaults.AuthenticationScheme);
+        await HttpContext.SignOutAsync(OpenIdConnectDefaults.AuthenticationScheme);
+
+        return RedirectToPage("/Index");
     }
 }

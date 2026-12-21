@@ -124,7 +124,15 @@ func main() {
 	})
 
 	logger.Info("starting Go sample API", slog.String("listen_addr", cfg.ListenAddr), slog.String("issuer", cfg.Issuer), slog.String("audience", cfg.Audience))
-	if err := http.ListenAndServe(cfg.ListenAddr, mux); err != nil {
+	server := &http.Server{
+		Addr:              cfg.ListenAddr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	if err := server.ListenAndServe(); err != nil {
 		logger.Error("server exited", slog.Any("error", err))
 		os.Exit(1)
 	}
@@ -176,7 +184,7 @@ func (a *app) handleMe(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 
-	token, rawToken, err := a.verifyBearer(ctx, r.Header.Get("Authorization"))
+	token, err := a.verifyBearer(ctx, r.Header.Get("Authorization"))
 	if err != nil {
 		if errors.Is(err, errUnauthorized) {
 			http.Error(w, err.Error(), http.StatusUnauthorized)
@@ -234,7 +242,6 @@ func (a *app) handleMe(w http.ResponseWriter, r *http.Request) {
 		a.logger.Error("write response", slog.Any("error", err))
 	} else {
 		a.logger.Info("token accepted", slog.String("subject", subj), slog.String("aud", strings.Join(aud, ",")), slog.String("actor_client", actorClient), slog.Int("scope_count", len(scopes)))
-		a.logger.Debug("raw token", slog.String("jwt", rawToken))
 	}
 }
 
@@ -243,19 +250,19 @@ var (
 	errForbidden    = errors.New("actor client not permitted")
 )
 
-func (a *app) verifyBearer(ctx context.Context, header string) (jwt.Token, string, error) {
+func (a *app) verifyBearer(ctx context.Context, header string) (jwt.Token, error) {
 	if !strings.HasPrefix(strings.ToLower(header), "bearer ") {
-		return nil, "", errUnauthorized
+		return nil, errUnauthorized
 	}
 
 	raw := strings.TrimSpace(header[7:])
 	if raw == "" {
-		return nil, "", errUnauthorized
+		return nil, errUnauthorized
 	}
 
 	set, err := a.getKeySet(ctx)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
 
 	token, err := jwt.ParseString(raw,
@@ -266,20 +273,20 @@ func (a *app) verifyBearer(ctx context.Context, header string) (jwt.Token, strin
 		jwt.WithValidate(true),
 	)
 	if err != nil {
-		return nil, "", fmt.Errorf("parse token: %w", err)
+		return nil, fmt.Errorf("parse token: %w", err)
 	}
 
 	actorClient, _ := extractActor(token)
 	if len(a.actClientAllowSet) > 0 {
 		if actorClient == "" {
-			return nil, "", errForbidden
+			return nil, errForbidden
 		}
 		if _, ok := a.actClientAllowSet[actorClient]; !ok {
-			return nil, "", errForbidden
+			return nil, errForbidden
 		}
 	}
 
-	return token, raw, nil
+	return token, nil
 }
 
 func (a *app) getKeySet(ctx context.Context) (jwk.Set, error) {

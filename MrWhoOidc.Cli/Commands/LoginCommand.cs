@@ -86,14 +86,25 @@ public sealed class LoginCommand : Command
         AnsiConsole.Write(new Rule("Device Login").LeftJustified());
         AnsiConsole.MarkupLine($"[green]User code:[/] [bold]{Markup.Escape(deviceAuthorization.UserCode)}[/]");
 
-        if (!string.IsNullOrWhiteSpace(deviceAuthorization.VerificationUriComplete))
+        if (!string.IsNullOrWhiteSpace(deviceAuthorization.VerificationUriComplete)
+            && IsSafeVerificationUri(normalizedServer, deviceAuthorization.VerificationUriComplete))
         {
             AnsiConsole.MarkupLine("Open this URL in your browser:");
             AnsiConsole.MarkupLine($"[link]{Markup.Escape(deviceAuthorization.VerificationUriComplete)}[/]");
         }
+        else if (!string.IsNullOrWhiteSpace(deviceAuthorization.VerificationUri)
+            && IsSafeVerificationUri(normalizedServer, deviceAuthorization.VerificationUri))
+        {
+            if (!string.IsNullOrWhiteSpace(deviceAuthorization.VerificationUriComplete))
+            {
+                AnsiConsole.MarkupLine("[yellow]Warning:[/] ignoring unexpected verification_uri_complete from server.");
+            }
+            AnsiConsole.MarkupLine($"Open {Markup.Escape(deviceAuthorization.VerificationUri)} and enter code [bold]{Markup.Escape(deviceAuthorization.UserCode)}[/].");
+        }
         else
         {
-            AnsiConsole.MarkupLine($"Open {Markup.Escape(deviceAuthorization.VerificationUri)} and enter code [bold]{Markup.Escape(deviceAuthorization.UserCode)}[/].");
+            throw new InvalidOperationException(
+                "The server returned a verification URI with an unsafe scheme or unexpected origin; aborting device login.");
         }
 
         AnsiConsole.MarkupLine("Waiting for device authorization to complete...");
@@ -205,6 +216,35 @@ public sealed class LoginCommand : Command
         }
 
         throw new TimeoutException("Timed out waiting for device authorization to complete.");
+    }
+
+    internal static bool IsSafeVerificationUri(string serverUrl, string candidateUri)
+    {
+        if (!Uri.TryCreate(serverUrl, UriKind.Absolute, out var serverUri)
+            || !Uri.TryCreate(candidateUri, UriKind.Absolute, out var candidate))
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrEmpty(candidate.UserInfo))
+        {
+            return false;
+        }
+
+        var schemeAllowed = string.Equals(candidate.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
+            || (string.Equals(candidate.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(serverUri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
+                && CliServerConnection.IsLoopbackHost(candidate.Host));
+
+        if (!schemeAllowed)
+        {
+            return false;
+        }
+
+        return string.Equals(
+            serverUri.GetLeftPart(UriPartial.Authority),
+            candidate.GetLeftPart(UriPartial.Authority),
+            StringComparison.OrdinalIgnoreCase);
     }
 
     private static string ResolveProfileName(CliConfig config, string serverUrl, string? tenantSlug, string? explicitProfile)

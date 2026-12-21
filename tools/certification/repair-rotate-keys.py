@@ -50,7 +50,7 @@ async def main():
     args = ap.parse_args()
 
     token = open(TOKEN_FILE).read().strip()
-    conformance = Conformance('https://www.certification.openid.net/', token, False)
+    conformance = Conformance('https://www.certification.openid.net/', token, True)
 
     print(f'Creating oidcc-server-rotate-keys in plan {args.plan_id} ...')
     info = await conformance.create_test_from_plan_with_variant(

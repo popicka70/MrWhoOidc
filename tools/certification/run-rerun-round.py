@@ -187,7 +187,7 @@ async def main():
     config_path = os.path.join(GEN, prof['config'])
     configuration = open(config_path).read()
     token = open(TOKEN_FILE).read().strip()
-    conformance = Conformance(SUITE_BASE, token, False)
+    conformance = Conformance(SUITE_BASE, token, True)
 
     if args.resume_plan_id:
         plan_id = args.resume_plan_id

@@ -6,7 +6,11 @@ using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.RazorPages;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+using Microsoft.IdentityModel.Tokens;
 using MrWhoOidc.Client.Authorization;
+using MrWhoOidc.Client.Jwks;
+using MrWhoOidc.Client.Options;
 using MrWhoOidc.Client.Tokens;
 
 namespace MrWhoOidc.RazorClient.Pages.Auth;
@@ -14,14 +18,36 @@ namespace MrWhoOidc.RazorClient.Pages.Auth;
 public class CallbackModel : PageModel
 {
     private const string ReturnUrlCookiePrefix = "mrwho-razorclient-return-url-";
+    private static readonly string[] AllowedIdTokenAlgorithms =
+    [
+        SecurityAlgorithms.RsaSha256,
+        SecurityAlgorithms.RsaSsaPssSha256,
+        SecurityAlgorithms.EcdsaSha256,
+        SecurityAlgorithms.RsaSha384,
+        SecurityAlgorithms.RsaSsaPssSha384,
+        SecurityAlgorithms.EcdsaSha384,
+        SecurityAlgorithms.RsaSha512,
+        SecurityAlgorithms.RsaSsaPssSha512,
+        SecurityAlgorithms.EcdsaSha512
+    ];
+
     private readonly IMrWhoAuthorizationManager _authorizationManager;
     private readonly IMrWhoTokenClient _tokenClient;
+    private readonly IMrWhoJwksCache _jwksCache;
+    private readonly IOptionsMonitor<MrWhoOidcClientOptions> _clientOptions;
     private readonly ILogger<CallbackModel> _logger;
 
-    public CallbackModel(IMrWhoAuthorizationManager authorizationManager, IMrWhoTokenClient tokenClient, ILogger<CallbackModel> logger)
+    public CallbackModel(
+        IMrWhoAuthorizationManager authorizationManager,
+        IMrWhoTokenClient tokenClient,
+        IMrWhoJwksCache jwksCache,
+        IOptionsMonitor<MrWhoOidcClientOptions> clientOptions,
+        ILogger<CallbackModel> logger)
     {
         _authorizationManager = authorizationManager;
         _tokenClient = tokenClient;
+        _jwksCache = jwksCache;
+        _clientOptions = clientOptions;
         _logger = logger;
     }
 
@@ -44,9 +70,11 @@ public class CallbackModel : PageModel
         {
             Error = validation.Error ?? error;
             ErrorDescription = validation.ErrorDescription ?? error_description;
-            if (!string.IsNullOrEmpty(validation.ErrorUri))
+            if (!string.IsNullOrEmpty(validation.ErrorUri)
+                && Uri.TryCreate(validation.ErrorUri, UriKind.Absolute, out var safeErrorUri)
+                && (safeErrorUri.Scheme == Uri.UriSchemeHttps || safeErrorUri.Scheme == Uri.UriSchemeHttp))
             {
-                ViewData["ErrorUri"] = validation.ErrorUri;
+                ViewData["ErrorUri"] = safeErrorUri.ToString();
             }
             if (validation.IsJarmResponse && _logger.IsEnabled(LogLevel.Debug))
             {
@@ -84,33 +112,58 @@ public class CallbackModel : PageModel
             return Page();
         }
 
-        ClaimsPrincipal principal;
-        var claims = new List<Claim>();
-        if (!string.IsNullOrEmpty(tokenResult.IdToken))
+        if (string.IsNullOrEmpty(tokenResult.IdToken))
         {
-            var handler = new JwtSecurityTokenHandler();
-            var jwt = handler.ReadJwtToken(tokenResult.IdToken);
-
-            if (!string.IsNullOrEmpty(validation.Nonce))
-            {
-                var nonceClaim = jwt.Claims.FirstOrDefault(c => string.Equals(c.Type, "nonce", StringComparison.Ordinal))?.Value;
-                if (!string.Equals(nonceClaim, validation.Nonce, StringComparison.Ordinal))
-                {
-                    Error = "invalid_nonce";
-                    ErrorDescription = "The nonce in the ID token did not match the request.";
-                    return Page();
-                }
-            }
-
-            claims.AddRange(jwt.Claims);
+            Error = "invalid_token";
+            ErrorDescription = "The token response did not include an ID token.";
+            return Page();
         }
-        else
+
+        if (string.IsNullOrEmpty(validation.Nonce))
         {
-            claims.Add(new Claim(ClaimTypes.NameIdentifier, "unknown"));
+            Error = "invalid_nonce";
+            ErrorDescription = "Missing expected nonce for ID token validation.";
+            return Page();
+        }
+
+        var options = _clientOptions.CurrentValue;
+        var jwks = await _jwksCache.GetAsync(HttpContext.RequestAborted).ConfigureAwait(false);
+        var validationParameters = new TokenValidationParameters
+        {
+            ValidateIssuer = true,
+            ValidIssuer = options.Issuer,
+            ValidateAudience = true,
+            ValidAudience = options.ClientId,
+            ValidateLifetime = true,
+            RequireExpirationTime = true,
+            RequireSignedTokens = true,
+            ValidateIssuerSigningKey = true,
+            IssuerSigningKeys = jwks.Keys,
+            ValidAlgorithms = AllowedIdTokenAlgorithms,
+            ClockSkew = TimeSpan.FromSeconds(30)
+        };
+
+        var handler = new JwtSecurityTokenHandler { MapInboundClaims = false };
+        var tokenValidation = await handler.ValidateTokenAsync(tokenResult.IdToken, validationParameters).ConfigureAwait(false);
+        if (!tokenValidation.IsValid)
+        {
+            _logger.LogWarning(tokenValidation.Exception, "ID token validation failed.");
+            Error = "invalid_id_token";
+            ErrorDescription = "The ID token failed signature or claim validation.";
+            return Page();
+        }
+
+        var claims = tokenValidation.ClaimsIdentity?.Claims.ToList() ?? [];
+        var nonceClaim = claims.FirstOrDefault(c => string.Equals(c.Type, "nonce", StringComparison.Ordinal))?.Value;
+        if (!string.Equals(nonceClaim, validation.Nonce, StringComparison.Ordinal))
+        {
+            Error = "invalid_nonce";
+            ErrorDescription = "The nonce in the ID token did not match the request.";
+            return Page();
         }
 
         var identity = new ClaimsIdentity(claims, CookieAuthenticationDefaults.AuthenticationScheme);
-        principal = new ClaimsPrincipal(identity);
+        var principal = new ClaimsPrincipal(identity);
 
         var tokens = new List<AuthenticationToken>();
         if (!string.IsNullOrEmpty(tokenResult.AccessToken))
@@ -186,7 +239,9 @@ public class CallbackModel : PageModel
             return null;
         }
 
-        if (returnUrl.StartsWith("//", StringComparison.Ordinal))
+        if (returnUrl.StartsWith("//", StringComparison.Ordinal)
+            || returnUrl.StartsWith("/\\", StringComparison.Ordinal)
+            || returnUrl.Contains('\\'))
         {
             return null;
         }

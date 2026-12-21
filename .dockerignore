@@ -28,6 +28,9 @@
 # the licensing private key, bootstrap token, or dev PFX into an image layer.
 **/secrets
 **/certs
+tools/certification/.generated
+tools/certification/conformance-token.txt
+e2e/.auth
 README.md
 !**/.gitignore
 !.git/HEAD

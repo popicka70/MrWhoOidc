@@ -52,7 +52,17 @@ public sealed class McpToolRegistryTests
     [TestMethod]
     public async Task ServerDiscovery_AllowsALoopbackHttpServer()
     {
-        // Loopback http is the CLI's exception for a local development server; the tool must not refuse it.
+        // Loopback http is the CLI's exception for a local development server, provided the origin matches a saved profile.
+        var config = new MrWhoOidc.Cli.Configuration.CliConfig
+        {
+            CurrentProfile = "local",
+            Profiles = new Dictionary<string, MrWhoOidc.Cli.Configuration.ProfileConfig>
+            {
+                ["local"] = new() { ServerUrl = "http://127.0.0.1:9/t/default" }
+            }
+        };
+        await config.SaveAsync();
+
         var registry = new McpToolRegistry();
         var args = new Dictionary<string, JsonElement>
         {
@@ -63,6 +73,7 @@ public sealed class McpToolRegistryTests
         var text = JsonSerializer.Serialize(result);
 
         Assert.IsFalse(text.Contains("Refusing to use", StringComparison.Ordinal), text);
+        Assert.IsFalse(text.Contains("Refusing discovery", StringComparison.Ordinal), text);
     }
 
     [TestMethod]

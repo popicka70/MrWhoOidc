@@ -50,8 +50,8 @@ public sealed class SetupCommand : Command
              git clone https://github.com/popicka70/MrWho.git && cd MrWho
              cp .env.example .env  # edit POSTGRES_PASSWORD, BOOTSTRAP_TOKEN
              docker compose up -d
-             # Bootstrap the first tenant (one-time):
-             curl -k -X POST https://localhost:8443/bootstrap \
+             # Bootstrap the first tenant (one-time; for self-signed local certs, trust the cert or pass --cacert):
+             curl -X POST https://localhost:8443/bootstrap \
                -H "Content-Type: application/json" \
                -H "X-Bootstrap-Token: $BOOTSTRAP_TOKEN" \
                -d '{"tenantSlug":"default","tenantName":"Default",
@@ -190,7 +190,7 @@ public sealed class SetupCommand : Command
         MCP:  server_discovery
 
         For client_credentials, test the token endpoint directly:
-          curl -k -X POST https://YOUR_SERVER/t/default/token \
+          curl -X POST https://YOUR_SERVER/t/default/token \
             -d "grant_type=client_credentials" \
             -d "client_id=myservice" \
             -d "client_secret=<SECRET>" \

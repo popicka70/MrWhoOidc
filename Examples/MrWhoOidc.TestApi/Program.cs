@@ -3,6 +3,8 @@ using System.Linq;
 using System.Security.Claims;
 using System.Text.Json;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.IdentityModel.Protocols;
+using Microsoft.IdentityModel.Protocols.OpenIdConnect;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -46,18 +48,22 @@ builder.Services.AddOptions<JwtBearerOptions>(JwtBearerDefaults.AuthenticationSc
         options.TokenValidationParameters.RoleClaimType = "role";
         options.TokenValidationParameters.ValidateIssuerSigningKey = true;
         options.TokenValidationParameters.RequireSignedTokens = true;
+        options.TokenValidationParameters.ValidAlgorithms =
+        [
+            SecurityAlgorithms.RsaSha256,
+            SecurityAlgorithms.RsaSsaPssSha256,
+            SecurityAlgorithms.EcdsaSha256,
+            SecurityAlgorithms.RsaSha384,
+            SecurityAlgorithms.RsaSsaPssSha384,
+            SecurityAlgorithms.EcdsaSha384,
+            SecurityAlgorithms.RsaSha512,
+            SecurityAlgorithms.RsaSsaPssSha512,
+            SecurityAlgorithms.EcdsaSha512
+        ];
 
-        options.TokenValidationParameters.IssuerSigningKeyResolver = (token, securityToken, kid, parameters) =>
-        {
-            var cache = sp.GetRequiredService<IMrWhoJwksCache>();
-            var jwks = cache.GetAsync().AsTask().GetAwaiter().GetResult();
-            IEnumerable<JsonWebKey> keys = jwks.Keys;
-            if (!string.IsNullOrEmpty(kid))
-            {
-                keys = keys.Where(k => string.Equals(k.Kid, kid, StringComparison.Ordinal));
-            }
-            return keys.Cast<SecurityKey>();
-        };
+        options.ConfigurationManager = new MrWhoJwksConfigurationManager(
+            sp.GetRequiredService<IMrWhoJwksCache>(),
+            sp.GetRequiredService<IOptionsMonitor<MrWhoOidcClientOptions>>());
 
         options.Events ??= new JwtBearerEvents();
         options.Events.OnAuthenticationFailed = context =>
@@ -202,3 +208,28 @@ static string? ReadBearerToken(HttpRequest request)
 }
 
 app.Run();
+
+sealed class MrWhoJwksConfigurationManager(
+    IMrWhoJwksCache cache,
+    IOptionsMonitor<MrWhoOidcClientOptions> clientOptions) : IConfigurationManager<OpenIdConnectConfiguration>
+{
+    public async Task<OpenIdConnectConfiguration> GetConfigurationAsync(CancellationToken cancel)
+    {
+        var jwks = await cache.GetAsync(cancel).ConfigureAwait(false);
+        var config = new OpenIdConnectConfiguration
+        {
+            Issuer = clientOptions.CurrentValue.Issuer
+        };
+
+        foreach (var key in jwks.Keys)
+        {
+            config.SigningKeys.Add(key);
+        }
+
+        return config;
+    }
+
+    public void RequestRefresh()
+    {
+    }
+}

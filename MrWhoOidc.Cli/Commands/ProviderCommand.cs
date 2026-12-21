@@ -145,7 +145,7 @@ public sealed class ProviderCommand : Command
             var typeOption = new Option<string?>("--type") { Description = "Provider type: Oidc or Saml" };
             var authorityOption = new Option<string?>("--authority") { Description = "OIDC issuer/authority URL" };
             var clientIdOption = new Option<string?>("--client-id") { Description = "OAuth client_id for this provider" };
-            var clientSecretOption = new Option<string?>("--client-secret") { Description = "OAuth client_secret for this provider" };
+            var clientSecretOption = new Option<string?>("--client-secret") { Description = "OAuth client_secret for this provider. Falls back to MRWHO_CLI_PROVIDER_CLIENT_SECRET env var. WARNING: command-line secrets appear in shell history and process listings." };
             var enabledOption = new Option<bool?>("--enabled") { Description = "Enable the provider (default: true)" };
             var isDefaultOption = new Option<bool?>("--is-default") { Description = "Set as the default provider" };
             var allowRegistrationOption = new Option<bool?>("--allow-registration") { Description = "Show this provider on public sign-in and registration pages in the default tenant" };
@@ -173,7 +173,12 @@ public sealed class ProviderCommand : Command
                     ?? throw new InvalidOperationException("--type is required (Oidc or Saml).");
                 var authority = parseResult.GetValue(authorityOption);
                 var clientId = parseResult.GetValue(clientIdOption);
-                var clientSecret = parseResult.GetValue(clientSecretOption);
+                var cliClientSecret = parseResult.GetValue(clientSecretOption);
+                if (!string.IsNullOrEmpty(cliClientSecret))
+                {
+                    Console.Error.WriteLine("WARNING: --client-secret exposes the secret in shell history and process listings. Set MRWHO_CLI_PROVIDER_CLIENT_SECRET instead.");
+                }
+                var clientSecret = cliClientSecret ?? Environment.GetEnvironmentVariable("MRWHO_CLI_PROVIDER_CLIENT_SECRET");
                 var enabled = parseResult.GetValue(enabledOption);
                 var isDefault = parseResult.GetValue(isDefaultOption);
                 var allowRegistration = parseResult.GetValue(allowRegistrationOption);
@@ -214,7 +219,7 @@ public sealed class ProviderCommand : Command
             var isDefaultOption = new Option<bool?>("--is-default") { Description = "Set as the default provider" };
             var authorityOption = new Option<string?>("--authority") { Description = "New OIDC authority URL" };
             var clientIdOption = new Option<string?>("--client-id") { Description = "New OAuth client_id" };
-            var clientSecretOption = new Option<string?>("--client-secret") { Description = "New OAuth client_secret" };
+            var clientSecretOption = new Option<string?>("--client-secret") { Description = "New OAuth client_secret. Falls back to MRWHO_CLI_PROVIDER_CLIENT_SECRET env var. WARNING: command-line secrets appear in shell history and process listings." };
             var allowRegistrationOption = new Option<bool?>("--allow-registration") { Description = "Show this provider on public sign-in and registration pages in the default tenant" };
             var serverOption = new Option<string?>("--server") { Description = "Server URL" };
             var profileOption = new Option<string?>("--profile") { Description = "Authenticated profile to use" };
@@ -240,7 +245,12 @@ public sealed class ProviderCommand : Command
                 var isDefault = parseResult.GetValue(isDefaultOption);
                 var authority = parseResult.GetValue(authorityOption);
                 var clientId = parseResult.GetValue(clientIdOption);
-                var clientSecret = parseResult.GetValue(clientSecretOption);
+                var cliClientSecret = parseResult.GetValue(clientSecretOption);
+                if (!string.IsNullOrEmpty(cliClientSecret))
+                {
+                    Console.Error.WriteLine("WARNING: --client-secret exposes the secret in shell history and process listings. Set MRWHO_CLI_PROVIDER_CLIENT_SECRET instead.");
+                }
+                var clientSecret = cliClientSecret ?? Environment.GetEnvironmentVariable("MRWHO_CLI_PROVIDER_CLIENT_SECRET");
                 var allowRegistration = parseResult.GetValue(allowRegistrationOption);
                 var server = parseResult.GetValue(serverOption);
                 var profile = parseResult.GetValue(profileOption);

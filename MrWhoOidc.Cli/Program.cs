@@ -42,7 +42,7 @@ internal static class Program
                 return 1;
             }
 
-            AnsiConsole.MarkupLine($"[red]Fatal error:[/] {ex.Message}");
+            AnsiConsole.MarkupLine($"[red]Fatal error:[/] {Markup.Escape(ex.Message)}");
             if (args.Contains("--verbose"))
             {
                 AnsiConsole.WriteException(ex);

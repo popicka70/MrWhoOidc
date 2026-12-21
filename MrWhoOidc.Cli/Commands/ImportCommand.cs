@@ -333,7 +333,7 @@ public sealed class ImportCommand : Command
                     var msg = c.TryGetProperty("message", out var m) ? m.GetString() : null;
                     var id = c.TryGetProperty("identifier", out var ident) ? ident.GetString() : null;
                     var res = c.TryGetProperty("suggestedResolution", out var sr) ? sr.GetString() : null;
-                    AnsiConsole.MarkupLine($"  [yellow]·[/] {Markup.Escape(id ?? "(unknown)")} — {Markup.Escape(msg ?? "")} [dim](suggested: {res ?? "skip"})[/]");
+                    AnsiConsole.MarkupLine($"  [yellow]·[/] {Markup.Escape(id ?? "(unknown)")} — {Markup.Escape(msg ?? "")} [dim](suggested: {Markup.Escape(res ?? "skip")})[/]");
                 }
             }
 
@@ -373,7 +373,7 @@ public sealed class ImportCommand : Command
                 if (root.TryGetProperty("obfuscatedSecretCount", out var cnt))
                 {
                     AnsiConsole.MarkupLine($"  [yellow]⚠[/]  {cnt.GetInt32()} obfuscated secret(s) detected. " +
-                        "Supply values via --client-secret when applying.");
+                        "Supply values via IMPORT_CLIENT_SECRET (preferred) or --client-secret when applying.");
                 }
             }
 

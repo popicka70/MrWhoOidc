@@ -7,13 +7,29 @@ const OIDC_UPSTREAMS = [
     'userinfo' => 'https://mrwho.onrender.com/t/default/userinfo',
 ];
 
+const MAX_REQUEST_BODY_BYTES = 16384;
+
+function sendSecurityHeaders(): void
+{
+    header('X-Content-Type-Options: nosniff');
+    header('X-Frame-Options: DENY');
+    header("Content-Security-Policy: frame-ancestors 'none'");
+    header('Referrer-Policy: no-referrer');
+    header('Cache-Control: no-store');
+}
+
 function respondJson(int $statusCode, array $payload): never
 {
     http_response_code($statusCode);
     header('Content-Type: application/json; charset=utf-8');
-    header('Cache-Control: no-store');
+    sendSecurityHeaders();
     echo json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
     exit;
+}
+
+function sanitizeHeaderValue(string $value): string
+{
+    return trim(str_replace(["\r", "\n", "\0"], '', $value));
 }
 
 if (!function_exists('curl_init')) {
@@ -37,15 +53,32 @@ if (($kind === 'metadata' || $kind === 'userinfo') && $requestMethod !== 'GET') 
 }
 
 $headers = ['Accept: application/json'];
-$authorizationHeader = $_SERVER['HTTP_AUTHORIZATION'] ?? '';
-$contentTypeHeader = $_SERVER['CONTENT_TYPE'] ?? '';
+$requestBody = null;
 
-if ($authorizationHeader !== '') {
-    $headers[] = 'Authorization: ' . $authorizationHeader;
+if ($kind === 'userinfo') {
+    $authorizationHeader = sanitizeHeaderValue((string)($_SERVER['HTTP_AUTHORIZATION'] ?? ''));
+    if ($authorizationHeader !== '' && preg_match('/[\x00-\x1F\x7F]/', $authorizationHeader) === 0) {
+        $headers[] = 'Authorization: ' . $authorizationHeader;
+    }
 }
 
-if ($contentTypeHeader !== '') {
-    $headers[] = 'Content-Type: ' . $contentTypeHeader;
+if ($kind === 'token') {
+    $contentTypeHeader = sanitizeHeaderValue((string)($_SERVER['CONTENT_TYPE'] ?? ''));
+    if ($contentTypeHeader !== '' && preg_match('/^application\/x-www-form-urlencoded(?:\s*;\s*charset=[A-Za-z0-9._-]+)?$/i', $contentTypeHeader) === 1) {
+        $headers[] = 'Content-Type: ' . $contentTypeHeader;
+    } else {
+        $headers[] = 'Content-Type: application/x-www-form-urlencoded';
+    }
+
+    $inputStream = fopen('php://input', 'rb');
+    if ($inputStream === false) {
+        respondJson(400, ['title' => 'Failed to read request body.']);
+    }
+    $requestBody = stream_get_contents($inputStream, MAX_REQUEST_BODY_BYTES + 1);
+    fclose($inputStream);
+    if ($requestBody === false || strlen($requestBody) > MAX_REQUEST_BODY_BYTES) {
+        respondJson(413, ['title' => 'Request body exceeds maximum allowed size.']);
+    }
 }
 
 $curlHandle = curl_init($upstreamUrl);
@@ -53,11 +86,13 @@ if ($curlHandle === false) {
     respondJson(500, ['title' => 'Failed to initialize upstream request.']);
 }
 
-$requestBody = file_get_contents('php://input');
-
 curl_setopt_array($curlHandle, [
     CURLOPT_RETURNTRANSFER => true,
-    CURLOPT_FOLLOWLOCATION => true,
+    CURLOPT_FOLLOWLOCATION => false,
+    CURLOPT_PROTOCOLS => CURLPROTO_HTTPS,
+    CURLOPT_REDIR_PROTOCOLS => CURLPROTO_HTTPS,
+    CURLOPT_SSL_VERIFYPEER => true,
+    CURLOPT_SSL_VERIFYHOST => 2,
     CURLOPT_TIMEOUT => 30,
     CURLOPT_CUSTOMREQUEST => $requestMethod,
     CURLOPT_HTTPHEADER => $headers,
@@ -66,16 +101,14 @@ curl_setopt_array($curlHandle, [
 
 $responseBody = curl_exec($curlHandle);
 if ($responseBody === false) {
-    $errorMessage = curl_error($curlHandle);
     curl_close($curlHandle);
-    respondJson(502, ['title' => 'Upstream OIDC request failed.', 'detail' => $errorMessage]);
+    respondJson(502, ['title' => 'Upstream OIDC request failed.']);
 }
 
 $statusCode = (int)curl_getinfo($curlHandle, CURLINFO_RESPONSE_CODE);
-$contentType = curl_getinfo($curlHandle, CURLINFO_CONTENT_TYPE) ?: 'application/json; charset=utf-8';
 curl_close($curlHandle);
 
 http_response_code($statusCode > 0 ? $statusCode : 502);
-header('Content-Type: ' . $contentType);
-header('Cache-Control: no-store');
+header('Content-Type: application/json; charset=utf-8');
+sendSecurityHeaders();
 echo $responseBody;

@@ -87,7 +87,9 @@
         
         <div class="actions">
             <a asp-page="/Secure" class="btn btn-primary">View Secure Page</a>
-            <a asp-page="/Account/Logout" class="btn btn-secondary">Logout</a>
+            <form method="post" asp-page="/Account/Logout" style="display:inline;">
+                <button type="submit" class="btn btn-secondary">Logout</button>
+            </form>
         </div>
 </section>
 

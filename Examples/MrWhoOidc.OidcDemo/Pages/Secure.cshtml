@@ -97,7 +97,9 @@
 
 <div class="actions">
     <a asp-page="/Index" class="btn btn-secondary">Back to Home</a>
-    <a asp-page="/Account/Logout" class="btn btn-primary">Logout</a>
+    <form method="post" asp-page="/Account/Logout" style="display:inline;">
+        <button type="submit" class="btn btn-primary">Logout</button>
+    </form>
 </div>
 
 @functions {

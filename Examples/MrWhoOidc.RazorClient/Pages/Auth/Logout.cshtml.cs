@@ -108,7 +108,9 @@ public class LogoutModel : PageModel
             return "/";
         }
 
-        if (returnUrl.StartsWith("//", StringComparison.Ordinal))
+        if (returnUrl.StartsWith("//", StringComparison.Ordinal)
+            || returnUrl.StartsWith("/\\", StringComparison.Ordinal)
+            || returnUrl.Contains('\\'))
         {
             return "/";
         }

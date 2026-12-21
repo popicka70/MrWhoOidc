@@ -18,7 +18,9 @@
                 @if (User.Identity?.IsAuthenticated == true)
                 {
                     <span class="user-name">@User.Identity.Name</span>
-                    <a asp-page="/Account/Logout">Logout</a>
+                    <form method="post" asp-page="/Account/Logout" style="display:inline;">
+                        <button type="submit">Logout</button>
+                    </form>
                 }
                 else
                 {

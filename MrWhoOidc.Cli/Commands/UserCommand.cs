@@ -173,7 +173,7 @@ public sealed class UserCommand : Command
             var usernameOption = new Option<string>("--username") { Description = "Username (required)" };
             var emailOption = new Option<string?>("--email") { Description = "Email address" };
             var nameOption = new Option<string?>("--name") { Description = "Display name" };
-            var passwordOption = new Option<string?>("--password") { Description = "Set a specific password (if omitted, a secure random password is generated)" };
+            var passwordOption = new Option<string?>("--password") { Description = "Set a specific password (omit to auto-generate, or set MRWHO_CLI_USER_PASSWORD env var). WARNING: command-line passwords appear in shell history and process listings." };
             var outputOption = new Option<string?>("--output") { Description = "File path for the credentials JSON output (defaults to ~/.mrwho-cli/exports/user-<username>-credentials.json)" };
             var overwriteOption = new Option<bool>("--overwrite") { Description = "Overwrite the output file if it already exists" };
             var serverOption = new Option<string?>("--server") { Description = "Server URL" };
@@ -194,7 +194,12 @@ public sealed class UserCommand : Command
                     ?? throw new InvalidOperationException("--username is required.");
                 var email = parseResult.GetValue(emailOption);
                 var name = parseResult.GetValue(nameOption);
-                var password = parseResult.GetValue(passwordOption);
+                var cliPassword = parseResult.GetValue(passwordOption);
+                if (!string.IsNullOrEmpty(cliPassword))
+                {
+                    Console.Error.WriteLine("WARNING: --password exposes the password in shell history and process listings. Omit it to auto-generate or set MRWHO_CLI_USER_PASSWORD instead.");
+                }
+                var password = cliPassword ?? Environment.GetEnvironmentVariable("MRWHO_CLI_USER_PASSWORD");
                 var output = parseResult.GetValue(outputOption);
                 var overwrite = parseResult.GetValue(overwriteOption);
                 var server = parseResult.GetValue(serverOption);

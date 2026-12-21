@@ -87,7 +87,7 @@ async def main():
     ap.add_argument('plan_ids', nargs='+')
     args = ap.parse_args()
     token = open(TOKEN_FILE).read().strip()
-    conformance = Conformance(SUITE_BASE, token, False)
+    conformance = Conformance(SUITE_BASE, token, True)
     summary = {}
     for pid in args.plan_ids:
         try:
