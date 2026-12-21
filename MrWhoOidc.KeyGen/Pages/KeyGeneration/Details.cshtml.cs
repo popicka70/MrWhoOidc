@@ -4,6 +4,7 @@ using Microsoft.EntityFrameworkCore;
 using MrWhoOidc.KeyGen.Domain.Models;
 using MrWhoOidc.KeyGen.Domain.Services;
 using MrWhoOidc.KeyGen.Persistence;
+using MrWhoOidc.KeyGen.Security;
 
 namespace MrWhoOidc.KeyGen.Pages.KeyGeneration;
 
@@ -59,12 +60,13 @@ public class DetailsModel : PageModel
     {
         try
         {
-            var success = await _keyGenerationService.RevokeKeyAsync(kid);
+            var revokedBy = IssuerIdentity.Describe(User);
+            var success = await _keyGenerationService.RevokeKeyAsync(kid, revokedBy);
 
             if (success)
             {
                 SuccessMessage = $"Key {kid} has been revoked successfully.";
-                _logger.LogInformation("Key {Kid} revoked from details page", kid);
+                _logger.LogInformation("Key {Kid} revoked from details page by {RevokedBy}", kid, revokedBy);
             }
             else
             {

@@ -5,6 +5,7 @@ using MrWhoOidc.Auth.Crypto;
 using MrWhoOidc.Auth.MultiTenancy;
 using MrWhoOidc.Auth.Persistence;
 using MrWhoOidc.Auth.Protocols;
+using MrWhoOidc.Auth.Services.KeyManagement;
 using MrWhoOidc.Auth.Services.Token;
 using MrWhoOidc.Auth.Settings;
 using Microsoft.IdentityModel.Tokens;
@@ -41,7 +42,8 @@ internal sealed class KeyRotationService(
     IKeyStore keyStore,
     ITenantAccessor tenantAccessor,
     ILogger<KeyRotationService> logger,
-    ISecretProtector? secretProtector = null) : IKeyRotationService
+    ISecretProtector? secretProtector = null,
+    ICachedKeyProvider? cachedKeyProvider = null) : IKeyRotationService
 {
     private const string NpgsqlProviderName = "Npgsql.EntityFrameworkCore.PostgreSQL";
     private const string SigningUse = "sig";
@@ -68,6 +70,7 @@ internal sealed class KeyRotationService(
             await keyStore.InvalidateActiveSigningKeyCacheAsync(tenantId, ct).ConfigureAwait(false);
             await keyStore.InvalidateActiveEncryptionKeyCacheAsync(tenantId, ct).ConfigureAwait(false);
             await keyStore.InvalidatePublicJwksCacheAsync(tenantId, ct).ConfigureAwait(false);
+            cachedKeyProvider?.InvalidateCache();
 
             if (r.ForRsaSizeUpgrade)
             {
@@ -117,6 +120,7 @@ internal sealed class KeyRotationService(
             // Invalidate JWKS cache since retired keys are no longer served
             await keyStore.InvalidatePublicJwksCacheAsync(tenantId, ct).ConfigureAwait(false);
             await keyStore.InvalidateActiveEncryptionKeyCacheAsync(tenantId, ct).ConfigureAwait(false);
+            cachedKeyProvider?.InvalidateCache();
 
             logger.LogInformation("Retired {Count} old signing or encryption keys for TenantId={TenantId}", oldKeys.Count, tenantId);
         }
@@ -147,6 +151,7 @@ internal sealed class KeyRotationService(
         await keyStore.InvalidateActiveSigningKeyCacheAsync(tenantId, ct).ConfigureAwait(false);
         await keyStore.InvalidateActiveEncryptionKeyCacheAsync(tenantId, ct).ConfigureAwait(false);
         await keyStore.InvalidatePublicJwksCacheAsync(tenantId, ct).ConfigureAwait(false);
+        cachedKeyProvider?.InvalidateCache();
 
         logger.LogInformation(
             "Forced signing key rotation. OldKid={OldKid}, NewKid={NewKid}, TenantId={TenantId}",
@@ -277,7 +282,14 @@ internal sealed class KeyRotationService(
         string jwkJson;
         string storedAlg;
 
-        if (alg.StartsWith("ES", StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(use, EncryptionUse, StringComparison.Ordinal))
+        {
+            using var rsa = RSA.Create(opts.RsaKeySizeBits);
+            var rsaJwk = RsaJwk.FromRSA(rsa, kid, alg: "RSA-OAEP", includePrivate: true, use: EncryptionUse);
+            jwkJson = rsaJwk.ToJson(includePrivate: true);
+            storedAlg = rsaJwk.Alg;
+        }
+        else if (alg.StartsWith("ES", StringComparison.OrdinalIgnoreCase))
         {
             var curve = alg.ToUpperInvariant() switch
             {

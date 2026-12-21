@@ -7,6 +7,7 @@ namespace Isopoh.Cryptography.Argon2;
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Text.RegularExpressions;
 using Isopoh.Cryptography.SecureArray;
 
@@ -15,6 +16,20 @@ using Isopoh.Cryptography.SecureArray;
 /// </summary>
 public static class DecodeExtension
 {
+    /// <summary>Upper bound for decoded Argon2 memory cost (256 MiB in KiB blocks).</summary>
+    public const int MaxDecodedMemoryCost = 262_144;
+
+    /// <summary>Upper bound for decoded Argon2 time cost (iterations).</summary>
+    public const int MaxDecodedTimeCost = 64;
+
+    /// <summary>Upper bound for decoded Argon2 lanes/parallelism.</summary>
+    public const int MaxDecodedParallelism = 64;
+
+    private const int MaxDecodedKeyIdLength = 64;
+    private const int MaxDecodedAssociatedDataLength = 256;
+    private const int MaxDecodedSaltLength = 128;
+    private const int MaxDecodedHashLength = 128;
+
     /// <summary>
     /// Regular expression to match an Argon2 string. Note: this accepts the
     /// '=' at the end of the B64 encoded values. These values are not supposed
@@ -115,6 +130,25 @@ public static class DecodeExtension
     /// </remarks>
     public static void DecodeString(this Argon2Memory memory, string hash)
     {
+        if (memory == null)
+        {
+            throw new ArgumentNullException(nameof(memory));
+        }
+
+        var (config, hashBytes) = DecodeConfig(hash, null);
+        try
+        {
+            memory.Reset(config);
+            hashBytes.AsSpan().CopyTo(memory.Hash);
+        }
+        finally
+        {
+            SecureArray.Zero(hashBytes);
+        }
+    }
+
+    internal static (Argon2Config Config, byte[] HashBytes) DecodeConfig(string hash, SecureArrayCall? secureArrayCall)
+    {
         if (hash == null)
         {
             throw new ArgumentNullException(nameof(hash));
@@ -126,9 +160,38 @@ public static class DecodeExtension
             throw new ArgumentException($"Invalid Argon2 hash string. Should be of format $argon2(i|d|id)[$v=<num>]$m=<num>,t=<num>,p=<num>[,keyid=<b64>][,data=<b64>][$<b64>[$<b64>]] - the last two optional values are salt and hash.");
         }
 
+        if (!int.TryParse(match.Groups["parallel"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var parallelism)
+            || parallelism < 1
+            || parallelism > MaxDecodedParallelism)
+        {
+            throw new ArgumentException($"Argon2 parallelism must be between 1 and {MaxDecodedParallelism}.", nameof(hash));
+        }
+
+        if (!int.TryParse(match.Groups["time"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var timeCost)
+            || timeCost < 1
+            || timeCost > MaxDecodedTimeCost)
+        {
+            throw new ArgumentException($"Argon2 time cost must be between 1 and {MaxDecodedTimeCost}.", nameof(hash));
+        }
+
+        if (!int.TryParse(match.Groups["memory"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var memoryCost)
+            || memoryCost < 1
+            || memoryCost > MaxDecodedMemoryCost)
+        {
+            throw new ArgumentException($"Argon2 memory cost must be between 1 and {MaxDecodedMemoryCost}.", nameof(hash));
+        }
+
         var typeGroup = match.Groups["type"]!;
         var optionalVersionGroup = match.Groups["version"];
         var (keyIdLength, associatedDataLength, saltLength, hashLength) = hash.Argon2RequiredBufferLengths();
+        if (keyIdLength < 0 || keyIdLength > MaxDecodedKeyIdLength
+            || associatedDataLength < 0 || associatedDataLength > MaxDecodedAssociatedDataLength
+            || saltLength < 0 || saltLength > MaxDecodedSaltLength
+            || hashLength < 0 || hashLength > MaxDecodedHashLength)
+        {
+            throw new ArgumentException("Argon2 encoded field length exceeds allowed bounds.", nameof(hash));
+        }
+
         var keyIdBytes = new byte[keyIdLength];
         if (match.Groups["keyid"].Success)
         {
@@ -153,8 +216,6 @@ public static class DecodeExtension
             FromBase64(hashBytes, match.Groups["digest"].Value, 0);
         }
 
-        var parallelism = int.Parse(match.Groups["parallel"].Value);
-
         var config = new Argon2Config
         {
             Version = optionalVersionGroup == null || optionalVersionGroup.Value == Version19
@@ -166,18 +227,18 @@ public static class DecodeExtension
                 DependentHashTag => Argon2Type.DataDependentAddressing,
                 _ => Argon2Type.HybridAddressing,
             },
-            HashLength = match.Groups["digest"].Success ? Base64Length(match.Groups["digest"].Value.ToCharArray()) : 0,
+            HashLength = hashLength,
             Salt = saltBytes,
             AssociatedData = associatedDataBytes,
             KeyIdentifier = keyIdBytes,
-            TimeCost = int.Parse(match.Groups["time"].Value),
-            MemoryCost = int.Parse(match.Groups["memory"].Value),
+            TimeCost = timeCost,
+            MemoryCost = memoryCost,
             Lanes = parallelism,
-            Threads = parallelism,
+            Threads = 1,
+            SecureArrayCall = secureArrayCall ?? SecureArray.DefaultCall,
         };
 
-        memory.Reset(config);
-        hashBytes.AsSpan().CopyTo(memory.Hash);
+        return (config, hashBytes);
     }
 
     /// <summary>
@@ -272,21 +333,21 @@ public static class DecodeExtension
         }
 
         pos = DecodeDecimal(out uint memoryCost, "$m=", str, pos);
-        if (pos < 0)
+        if (pos < 0 || memoryCost < 1 || memoryCost > MaxDecodedMemoryCost)
         {
             hash = null;
             return false;
         }
 
         pos = DecodeDecimal(out uint timeCost, ",t=", str, pos);
-        if (pos < 0)
+        if (pos < 0 || timeCost < 1 || timeCost > MaxDecodedTimeCost)
         {
             hash = null;
             return false;
         }
 
         pos = DecodeDecimal(out uint lanes, ",p=", str, pos);
-        if (pos < 0)
+        if (pos < 0 || lanes < 1 || lanes > MaxDecodedParallelism)
         {
             hash = null;
             return false;
@@ -295,7 +356,8 @@ public static class DecodeExtension
         if (!TryGetAssociatedData(
             str,
             ref pos,
-            out byte[]? associatedData))
+            out byte[]? associatedData)
+            || (associatedData is { Length: > MaxDecodedAssociatedDataLength }))
         {
             hash = null;
             return false;
@@ -307,7 +369,7 @@ public static class DecodeExtension
             config.TimeCost = (int)timeCost;
             config.MemoryCost = (int)memoryCost;
             config.Lanes = (int)lanes;
-            config.Threads = (int)lanes;
+            config.Threads = 1;
             config.AssociatedData = associatedData;
             config.Version = version;
             hash = null;
@@ -315,7 +377,7 @@ public static class DecodeExtension
         }
 
         pos = DecodeBase64(out byte[]? salt, "$", str, pos);
-        if (pos < 0)
+        if (pos < 0 || (salt is { Length: > MaxDecodedSaltLength }))
         {
             hash = null;
             return false;
@@ -327,7 +389,7 @@ public static class DecodeExtension
             config.TimeCost = (int)timeCost;
             config.MemoryCost = (int)memoryCost;
             config.Lanes = (int)lanes;
-            config.Threads = (int)lanes;
+            config.Threads = 1;
             config.Salt = salt;
             config.AssociatedData = associatedData;
             config.Version = version;
@@ -343,7 +405,7 @@ public static class DecodeExtension
 
         ++pos;
         int hashLength = Base64Length(str, pos);
-        if (hashLength < 0)
+        if (hashLength < 0 || hashLength > MaxDecodedHashLength)
         {
             hash = null;
             return false;
@@ -372,7 +434,7 @@ public static class DecodeExtension
             config.TimeCost = (int)timeCost;
             config.MemoryCost = (int)memoryCost;
             config.Lanes = (int)lanes;
-            config.Threads = (int)lanes;
+            config.Threads = 1;
             config.Salt = salt;
             config.AssociatedData = associatedData;
             config.Version = version;

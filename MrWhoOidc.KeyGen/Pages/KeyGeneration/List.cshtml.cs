@@ -4,6 +4,7 @@ using Microsoft.EntityFrameworkCore;
 using MrWhoOidc.KeyGen.Domain.Models;
 using MrWhoOidc.KeyGen.Domain.Services;
 using MrWhoOidc.KeyGen.Persistence;
+using MrWhoOidc.KeyGen.Security;
 
 namespace MrWhoOidc.KeyGen.Pages.KeyGeneration;
 
@@ -38,10 +39,11 @@ public class ListModel : PageModel
 
     public async Task OnGetAsync(string? status = null, string? algorithm = null, int page = 1, int pageSize = 20)
     {
-        CurrentPage = page;
-        PageSize = pageSize;
+        const int maxPageSize = 100;
+        PageSize = Math.Clamp(pageSize, 1, maxPageSize);
+        CurrentPage = Math.Max(1, page);
 
-        var query = _context.KeyPairMetadata.AsQueryable();
+        var query = _context.KeyPairMetadata.AsNoTracking().AsQueryable();
 
         // Filter by status if provided
         if (!string.IsNullOrEmpty(status))
@@ -57,19 +59,19 @@ public class ListModel : PageModel
 
         // Get total count for pagination
         TotalCount = await query.CountAsync();
-        TotalPages = (int)Math.Ceiling(TotalCount / (double)PageSize);
+        TotalPages = TotalCount == 0 ? 0 : (int)Math.Ceiling(TotalCount / (double)PageSize);
 
         // Ensure page is within valid range
-        if (CurrentPage < 1) CurrentPage = 1;
         if (CurrentPage > TotalPages && TotalPages > 0) CurrentPage = TotalPages;
 
-        // Order by created date descending (newest first) and apply pagination
-        // AsEnumerable() to switch to client-side evaluation for DateTimeOffset ordering
-        var allKeys = await query.ToListAsync();
-        Keys = allKeys
-            .OrderByDescending(k => k.CreatedAt)
+        // Paginate in the database using the time-ordered UUIDv7 primary key (SQLite cannot ORDER BY DateTimeOffset).
+        var pageItems = await query
+            .OrderByDescending(k => k.Id)
             .Skip((CurrentPage - 1) * PageSize)
             .Take(PageSize)
+            .ToListAsync();
+        Keys = pageItems
+            .OrderByDescending(k => k.CreatedAt)
             .ToList();
     }
 
@@ -77,12 +79,13 @@ public class ListModel : PageModel
     {
         try
         {
-            var success = await _keyGenerationService.RevokeKeyAsync(kid);
+            var revokedBy = IssuerIdentity.Describe(User);
+            var success = await _keyGenerationService.RevokeKeyAsync(kid, revokedBy);
 
             if (success)
             {
                 SuccessMessage = $"Key {kid} has been revoked successfully.";
-                _logger.LogInformation("Key {Kid} revoked", kid);
+                _logger.LogInformation("Key {Kid} revoked by {RevokedBy}", kid, revokedBy);
             }
             else
             {

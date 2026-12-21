@@ -71,6 +71,8 @@ public sealed class DPoPValidator : IDPoPValidator
             return Task.FromResult(new DPoPValidationResult(false, null, null, null, null, "missing_dpop"));
         }
 
+        JsonDocument? parsedJwkDoc = null;
+        IDisposable? disposableKey = null;
         try
         {
             var handler = new JwtSecurityTokenHandler();
@@ -81,25 +83,27 @@ public sealed class DPoPValidator : IDPoPValidator
                 return Task.FromResult(new DPoPValidationResult(false, null, null, null, null, "invalid_typ"));
             }
 
-            if (unsigned.Header["jwk"] is not JsonElement jwkElement)
+            JsonElement jwkElement;
+            if (unsigned.Header.TryGetValue("jwk", out var headerJwk) && headerJwk is JsonElement existingElement)
             {
-                // sometimes handler deserializes to JsonElement; if not, try raw header data
-                if (unsigned.Header.TryGetValue("jwk", out var jwkObj) && jwkObj is string jwkString)
-                {
-                    jwkElement = JsonDocument.Parse(jwkString).RootElement;
-                }
-                else
-                {
-                    // attempt to read from raw header
-                    var rawHeaderJson = unsigned.EncodedHeader;
-                    var headerBytes = Base64UrlEncoder.DecodeBytes(rawHeaderJson);
-                    using var json = JsonDocument.Parse(headerBytes);
-                    if (!json.RootElement.TryGetProperty("jwk", out jwkElement))
-                        return Task.FromResult(new DPoPValidationResult(false, null, null, null, null, "missing_jwk"));
-                }
+                jwkElement = existingElement;
+            }
+            else if (headerJwk is string jwkString)
+            {
+                parsedJwkDoc = JsonDocument.Parse(jwkString);
+                jwkElement = parsedJwkDoc.RootElement;
+            }
+            else
+            {
+                // attempt to read from raw header
+                var rawHeaderJson = unsigned.EncodedHeader;
+                var headerBytes = Base64UrlEncoder.DecodeBytes(rawHeaderJson);
+                parsedJwkDoc = JsonDocument.Parse(headerBytes);
+                if (!parsedJwkDoc.RootElement.TryGetProperty("jwk", out jwkElement))
+                    return Task.FromResult(new DPoPValidationResult(false, null, null, null, null, "missing_jwk"));
             }
 
-            var key = CreateSecurityKeyFromJwk(jwkElement);
+            var key = CreateSecurityKeyFromJwk(jwkElement, out disposableKey);
             if (key is null)
             {
                 return Task.FromResult(new DPoPValidationResult(false, null, null, null, null, "unsupported_jwk"));
@@ -113,7 +117,8 @@ public sealed class DPoPValidator : IDPoPValidator
                 ValidateAudience = false,
                 ValidateIssuer = false,
                 ValidateLifetime = false,
-                ValidAlgorithms = AllowedAlgs
+                ValidAlgorithms = AllowedAlgs,
+                CryptoProviderFactory = new CryptoProviderFactory { CacheSignatureProviders = false }
             };
 
             handler.ValidateToken(header, parameters, out var validatedToken);
@@ -185,10 +190,17 @@ public sealed class DPoPValidator : IDPoPValidator
             _logger.LogWarning(ex, "DPoP proof validation failed for {Method} {Endpoint}", http.Request.Method, absoluteEndpointUrl);
             return Task.FromResult(new DPoPValidationResult(false, null, null, null, null, "validation_error"));
         }
+        finally
+        {
+            disposableKey?.Dispose();
+            parsedJwkDoc?.Dispose();
+        }
     }
 
-    private static SecurityKey? CreateSecurityKeyFromJwk(JsonElement jwk)
+    private static SecurityKey? CreateSecurityKeyFromJwk(JsonElement jwk, out IDisposable? disposableKey)
     {
+        disposableKey = null;
+
         // RFC 9449 §4.2: the header carries a public key. A JWK with private members means the client leaked its
         // key into every request; refuse it rather than bind tokens to it.
         foreach (var member in new[] { "d", "p", "q", "dp", "dq", "qi", "oth", "k" })
@@ -202,8 +214,11 @@ public sealed class DPoPValidator : IDPoPValidator
         {
             if (!jwk.TryGetProperty("crv", out var crvEl) || !jwk.TryGetProperty("x", out var xEl) || !jwk.TryGetProperty("y", out var yEl)) return null;
             var crv = crvEl.GetString();
-            var x = Base64UrlEncoder.DecodeBytes(xEl.GetString());
-            var y = Base64UrlEncoder.DecodeBytes(yEl.GetString());
+            var xStr = xEl.GetString();
+            var yStr = yEl.GetString();
+            if (!IsValidBase64Url(xStr) || !IsValidBase64Url(yStr)) return null;
+            var x = Base64UrlEncoder.DecodeBytes(xStr);
+            var y = Base64UrlEncoder.DecodeBytes(yStr);
             var ecParams = new ECParameters
             {
                 Q = new ECPoint { X = x, Y = y },
@@ -219,18 +234,39 @@ public sealed class DPoPValidator : IDPoPValidator
                 return null;
             }
             var ecdsa = ECDsa.Create();
-            ecdsa.ImportParameters(ecParams);
-            return new ECDsaSecurityKey(ecdsa) { KeyId = null };
+            try
+            {
+                ecdsa.ImportParameters(ecParams);
+                disposableKey = ecdsa;
+                return new ECDsaSecurityKey(ecdsa) { KeyId = null };
+            }
+            catch
+            {
+                ecdsa.Dispose();
+                throw;
+            }
         }
         if (string.Equals(kty, "RSA", StringComparison.Ordinal))
         {
             if (!jwk.TryGetProperty("n", out var nEl) || !jwk.TryGetProperty("e", out var eEl)) return null;
-            var n = Base64UrlEncoder.DecodeBytes(nEl.GetString());
-            var e = Base64UrlEncoder.DecodeBytes(eEl.GetString());
+            var nStr = nEl.GetString();
+            var eStr = eEl.GetString();
+            if (!IsValidBase64Url(nStr) || !IsValidBase64Url(eStr)) return null;
+            var n = Base64UrlEncoder.DecodeBytes(nStr);
+            var e = Base64UrlEncoder.DecodeBytes(eStr);
             if (n.Length < 256) return null; // RSA keys below 2048 bits are refused.
             var rsa = RSA.Create();
-            rsa.ImportParameters(new RSAParameters { Modulus = n, Exponent = e });
-            return new RsaSecurityKey(rsa) { KeyId = null };
+            try
+            {
+                rsa.ImportParameters(new RSAParameters { Modulus = n, Exponent = e });
+                disposableKey = rsa;
+                return new RsaSecurityKey(rsa) { KeyId = null };
+            }
+            catch
+            {
+                rsa.Dispose();
+                throw;
+            }
         }
         return null;
     }
@@ -243,19 +279,49 @@ public sealed class DPoPValidator : IDPoPValidator
         if (string.Equals(kty, "EC", StringComparison.Ordinal))
         {
             if (!jwk.TryGetProperty("crv", out var crvEl) || !jwk.TryGetProperty("x", out var xEl) || !jwk.TryGetProperty("y", out var yEl)) return string.Empty;
+            var crv = crvEl.GetString();
+            var x = xEl.GetString();
+            var y = yEl.GetString();
+            if (!string.Equals(crv, "P-256", StringComparison.Ordinal) || !IsValidBase64Url(x) || !IsValidBase64Url(y)) return string.Empty;
             // Members MUST be ordered lexicographically by member name
-            json = $"{{\"crv\":\"{crvEl.GetString()}\",\"kty\":\"EC\",\"x\":\"{xEl.GetString()}\",\"y\":\"{yEl.GetString()}\"}}";
+            json = $"{{\"crv\":\"{crv}\",\"kty\":\"EC\",\"x\":\"{x}\",\"y\":\"{y}\"}}";
         }
         else if (string.Equals(kty, "RSA", StringComparison.Ordinal))
         {
             if (!jwk.TryGetProperty("e", out var eEl) || !jwk.TryGetProperty("n", out var nEl)) return string.Empty;
-            json = $"{{\"e\":\"{eEl.GetString()}\",\"kty\":\"RSA\",\"n\":\"{nEl.GetString()}\"}}";
+            var e = eEl.GetString();
+            var n = nEl.GetString();
+            if (!IsValidBase64Url(e) || !IsValidBase64Url(n)) return string.Empty;
+            json = $"{{\"e\":\"{e}\",\"kty\":\"RSA\",\"n\":\"{n}\"}}";
         }
         else return string.Empty;
 
         var bytes = Encoding.UTF8.GetBytes(json);
         var hash = SHA256.HashData(bytes);
         return Base64UrlEncoder.Encode(hash);
+    }
+
+    private static bool IsValidBase64Url(string? value)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            return false;
+        }
+
+        foreach (var ch in value)
+        {
+            var valid = (ch >= 'A' && ch <= 'Z')
+                || (ch >= 'a' && ch <= 'z')
+                || (ch >= '0' && ch <= '9')
+                || ch == '-'
+                || ch == '_';
+            if (!valid)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 }
 

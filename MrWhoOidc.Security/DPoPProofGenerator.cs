@@ -43,7 +43,9 @@ public sealed class EphemeralDpopKeyStore : IDPoPKeyStore, IDisposable
         {
             if (_current is null || _current.ExpiresAt <= DateTimeOffset.UtcNow)
             {
+                var previous = _current;
                 _current = CreateKey();
+                DisposeKeyMaterial(previous);
             }
             return ValueTask.FromResult(_current!);
         }
@@ -52,25 +54,67 @@ public sealed class EphemeralDpopKeyStore : IDPoPKeyStore, IDisposable
     private DPoPKeyMaterial CreateKey()
     {
         var ecdsa = ECDsa.Create(ECCurve.NamedCurves.nistP256);
-        var securityKey = new ECDsaSecurityKey(ecdsa)
+        try
         {
-            KeyId = Base64UrlEncoder.Encode(RandomNumberGenerator.GetBytes(16))
-        };
+            var kid = Base64UrlEncoder.Encode(RandomNumberGenerator.GetBytes(16));
+            var securityKey = new ECDsaSecurityKey(ecdsa)
+            {
+                KeyId = kid
+            };
 
-        var jwk = JsonWebKeyConverter.ConvertFromECDsaSecurityKey(securityKey);
-        jwk.KeyId = securityKey.KeyId;
-        jwk.Alg = SecurityAlgorithms.EcdsaSha256;
-        jwk.Use = JsonWebKeyUseNames.Sig;
+            // Export public-only parameters so private key material ('d') is never serialized into the JWK header.
+            var publicParameters = ecdsa.ExportParameters(includePrivateParameters: false);
+            var x = Base64UrlEncoder.Encode(publicParameters.Q.X);
+            var y = Base64UrlEncoder.Encode(publicParameters.Q.Y);
+            var jwk = new JsonWebKey
+            {
+                Kty = JsonWebAlgorithmsKeyTypes.EllipticCurve,
+                Crv = JsonWebKeyECTypes.P256,
+                X = x,
+                Y = y,
+                KeyId = kid,
+                Alg = SecurityAlgorithms.EcdsaSha256,
+                Use = JsonWebKeyUseNames.Sig
+            };
 
-        var jwkJson = jwk.ToString() ?? throw new InvalidOperationException("Unable to serialize JsonWebKey.");
-        return new DPoPKeyMaterial(securityKey, jwk, jwkJson, DateTimeOffset.UtcNow.Add(_rotationInterval));
+            var jwkJson = JsonSerializer.Serialize(new Dictionary<string, string>
+            {
+                ["kty"] = jwk.Kty,
+                ["crv"] = jwk.Crv,
+                ["x"] = x,
+                ["y"] = y,
+                ["kid"] = kid,
+                ["alg"] = jwk.Alg,
+                ["use"] = jwk.Use
+            });
+
+            return new DPoPKeyMaterial(securityKey, jwk, jwkJson, DateTimeOffset.UtcNow.Add(_rotationInterval));
+        }
+        catch
+        {
+            ecdsa.Dispose();
+            throw;
+        }
     }
 
     public void Dispose()
     {
-        if (_current?.Key is ECDsaSecurityKey ecdsaKey)
+        lock (_lock)
+        {
+            DisposeKeyMaterial(_current);
+            _current = null;
+        }
+    }
+
+    private static void DisposeKeyMaterial(DPoPKeyMaterial? material)
+    {
+        if (material?.Key is ECDsaSecurityKey ecdsaKey)
         {
             ecdsaKey.ECDsa?.Dispose();
+        }
+        else if (material?.Key is RsaSecurityKey rsaKey)
+        {
+            rsaKey.Rsa?.Dispose();
         }
     }
 }
@@ -113,11 +157,16 @@ public sealed class JwtDpopProofGenerator : IDPoPProofGenerator
         }
 
         using var jwkDocument = JsonDocument.Parse(keyMaterial.JwkJson);
-        var header = new JwtHeader(credentials)
+        foreach (var privateMember in new[] { "d", "p", "q", "dp", "dq", "qi", "oth", "k" })
         {
-            {"typ", "dpop+jwt"},
-            {"jwk", jwkDocument.RootElement.Clone() }
-        };
+            if (jwkDocument.RootElement.TryGetProperty(privateMember, out _))
+            {
+                throw new InvalidOperationException($"DPoP JWK must not contain private member '{privateMember}'.");
+            }
+        }
+        var header = new JwtHeader(credentials);
+        header["typ"] = "dpop+jwt";
+        header["jwk"] = jwkDocument.RootElement.Clone();
 
         var token = new JwtSecurityToken(header, payload);
         var handler = new JwtSecurityTokenHandler();

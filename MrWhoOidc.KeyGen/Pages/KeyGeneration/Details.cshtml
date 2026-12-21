@@ -74,6 +74,12 @@ else
                         {
                             <dt class="col-sm-4">Revoked At</dt>
                             <dd class="col-sm-8">@Model.Key.RevokedAt.Value.ToString("yyyy-MM-dd HH:mm:ss") UTC</dd>
+
+                            @if (!string.IsNullOrEmpty(Model.Key.RevokedBy))
+                            {
+                                <dt class="col-sm-4">Revoked By</dt>
+                                <dd class="col-sm-8">@Model.Key.RevokedBy</dd>
+                            }
                         }
 
                         <dt class="col-sm-4">Total Downloads</dt>

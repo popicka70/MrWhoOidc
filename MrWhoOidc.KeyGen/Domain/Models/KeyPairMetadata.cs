@@ -56,6 +56,11 @@ public class KeyPairMetadata
     public DateTimeOffset? RevokedAt { get; set; }
 
     /// <summary>
+    /// User/identity who revoked the key (null if active).
+    /// </summary>
+    public string? RevokedBy { get; set; }
+
+    /// <summary>
     /// User/identity who generated the key (if auth is implemented).
     /// </summary>
     public string? CreatedBy { get; set; }

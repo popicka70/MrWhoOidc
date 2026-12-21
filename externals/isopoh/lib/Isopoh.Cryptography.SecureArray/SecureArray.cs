@@ -11,6 +11,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Threading;
 
 /// <summary>
@@ -269,17 +270,18 @@ public class SecureArray
     public static void Zero<T>(Span<T> buffer, SecureArrayCall? call = null)
         where T : struct
     {
-        GCHandle bufHandle = GCHandle.Alloc(buffer.GetPinnableReference(), GCHandleType.Pinned);
-        try
+        if (buffer.IsEmpty)
         {
-            IntPtr bufPtr = bufHandle.AddrOfPinnedObject();
-            var cnt = new UIntPtr((uint)buffer.Length * (uint)BuiltInTypeElementSize(buffer));
-            (call?.ZeroMemory ?? DefaultCall.ZeroMemory)(bufPtr, cnt);
+            return;
         }
-        finally
-        {
-            bufHandle.Free();
-        }
+
+        _ = BuiltInTypeElementSize(buffer);
+        _ = call;
+#if NETSTANDARD2_1_OR_GREATER || NETCOREAPP2_1_OR_GREATER
+        CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(buffer));
+#else
+        buffer.Clear();
+#endif
     }
 
     /// <summary>
@@ -317,6 +319,7 @@ public class SecureArray
         }
         finally
         {
+            this.virtualLocked = false;
             this.handle.Free();
             this.handle = default(GCHandle);
         }

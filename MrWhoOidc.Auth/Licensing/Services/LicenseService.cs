@@ -7,6 +7,7 @@ using System.Diagnostics;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Primitives;
 using MrWhoOidc.Auth.Licensing.Entities;
 using MrWhoOidc.Auth.Licensing.Models;
 using MrWhoOidc.Auth.Licensing.Options;
@@ -33,6 +34,8 @@ internal sealed class LicenseService : ILicenseService
     private readonly IMultiTenancyStateProvider? _multiTenancyStateProvider;
     private readonly IDefaultTenantContext? _defaultTenantContext;
     private readonly ITenantLicenseModeProvider? _tenantLicenseModeProvider;
+    private readonly object _effectiveEpochLock = new();
+    private CancellationTokenSource _platformEffectiveEpoch = new();
 
     public LicenseService(
         ILicenseRepository repository,
@@ -61,7 +64,12 @@ internal sealed class LicenseService : ILicenseService
         var cacheKey = BuildCacheKey(tenantId);
         if (_cache.TryGetValue(cacheKey, out LicenseInfo? cached) && cached is not null)
         {
-            return cached;
+            if (IsCacheEntryStillValid(cached))
+            {
+                return cached;
+            }
+
+            _cache.Remove(cacheKey);
         }
 
         var license = await _repository.GetActiveLicenseAsync(tenantId, cancellationToken).ConfigureAwait(false);
@@ -121,7 +129,12 @@ internal sealed class LicenseService : ILicenseService
         var effectiveCacheKey = $"{EffectiveLicenseCacheKeyPrefix}{tenantId}";
         if (_cache.TryGetValue(effectiveCacheKey, out LicenseInfo? cached) && cached is not null)
         {
-            return cached;
+            if (IsCacheEntryStillValid(cached))
+            {
+                return cached;
+            }
+
+            _cache.Remove(effectiveCacheKey);
         }
 
         // Check if we're in single-tenant mode
@@ -577,13 +590,73 @@ internal sealed class LicenseService : ILicenseService
             return;
         }
 
-        _cache.Set(cacheKey, license, duration);
+        var entryOptions = new MemoryCacheEntryOptions
+        {
+            AbsoluteExpirationRelativeToNow = duration
+        };
+
+        if (cacheKey.StartsWith(EffectiveLicenseCacheKeyPrefix, StringComparison.Ordinal))
+        {
+            CancellationToken token;
+            lock (_effectiveEpochLock)
+            {
+                token = _platformEffectiveEpoch.Token;
+            }
+
+            entryOptions.AddExpirationToken(new CancellationChangeToken(token));
+        }
+
+        _cache.Set(cacheKey, license, entryOptions);
     }
 
     private void InvalidateCache(Guid? tenantId)
     {
         var cacheKey = BuildCacheKey(tenantId);
         _cache.Remove(cacheKey);
+
+        if (tenantId.HasValue)
+        {
+            _cache.Remove($"{EffectiveLicenseCacheKeyPrefix}{tenantId.Value}");
+            return;
+        }
+
+        // Platform license changed: expire all effective-license:{tenantId} entries in O(1).
+        CancellationTokenSource oldEpoch;
+        lock (_effectiveEpochLock)
+        {
+            oldEpoch = _platformEffectiveEpoch;
+            _platformEffectiveEpoch = new CancellationTokenSource();
+        }
+
+        // Do not dispose oldEpoch: concurrent SetCache callers may still register callbacks on the
+        // captured token, and this CTS never allocates a WaitHandle or timer.
+        oldEpoch.Cancel();
+    }
+
+    private bool IsCacheEntryStillValid(LicenseInfo cached)
+    {
+        var now = _timeProvider.GetUtcNow();
+        if (cached.ValidUntil >= now)
+        {
+            return true;
+        }
+
+        if (!_options.StrictValidation && _options.GracePeriodDays > 0)
+        {
+            DateTimeOffset graceWindowEnd;
+            try
+            {
+                graceWindowEnd = cached.ValidUntil.AddDays(_options.GracePeriodDays);
+            }
+            catch (ArgumentOutOfRangeException)
+            {
+                graceWindowEnd = DateTimeOffset.MaxValue;
+            }
+
+            return now <= graceWindowEnd;
+        }
+
+        return false;
     }
 
     private TimeSpan GetCacheDuration()
@@ -649,7 +722,12 @@ internal sealed class LicenseService : ILicenseService
             return Task.FromResult<LicenseValidationResult?>(LicenseValidationResult.ScopeMismatch("Tenant licenses must be installed within a tenant context."));
         }
 
-        if (licenseInfo.LicensedTenantId.HasValue && licenseInfo.LicensedTenantId.Value != tenantId.Value)
+        if (!licenseInfo.LicensedTenantId.HasValue)
+        {
+            return Task.FromResult<LicenseValidationResult?>(LicenseValidationResult.TenantMismatch("Tenant license must be bound to a tenant_id."));
+        }
+
+        if (licenseInfo.LicensedTenantId.Value != tenantId.Value)
         {
             return Task.FromResult<LicenseValidationResult?>(LicenseValidationResult.TenantMismatch("License issued to a different tenant."));
         }

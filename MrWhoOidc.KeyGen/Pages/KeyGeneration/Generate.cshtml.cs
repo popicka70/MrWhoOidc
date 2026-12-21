@@ -9,10 +9,12 @@ namespace MrWhoOidc.KeyGen.Pages.KeyGeneration;
 public class GenerateModel : PageModel
 {
     private readonly IKeyGenerationService _keyGenerationService;
+    private readonly ILogger<GenerateModel>? _logger;
 
-    public GenerateModel(IKeyGenerationService keyGenerationService)
+    public GenerateModel(IKeyGenerationService keyGenerationService, ILogger<GenerateModel>? logger = null)
     {
         _keyGenerationService = keyGenerationService;
+        _logger = logger;
     }
 
     [BindProperty]
@@ -113,7 +115,8 @@ public class GenerateModel : PageModel
         }
         catch (Exception ex)
         {
-            ErrorMessage = $"Failed to generate key pair: {ex.Message}";
+            _logger?.LogError(ex, "Failed to generate key pair for algorithm {Algorithm}", Algorithm);
+            ErrorMessage = "Failed to generate key pair. Please check the server logs for details.";
             return Page();
         }
     }

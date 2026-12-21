@@ -90,9 +90,9 @@ public sealed class CachingEntitlementsProvider(
 
     private static string BuildCacheKey(string subjectId, string? tenantId, string productKey)
     {
-        var subjectPart = string.IsNullOrWhiteSpace(subjectId) ? "-" : subjectId.Trim().ToLowerInvariant();
-        var tenantPart = string.IsNullOrWhiteSpace(tenantId) ? "-" : tenantId.Trim().ToLowerInvariant();
-        var productPart = string.IsNullOrWhiteSpace(productKey) ? "-" : productKey.Trim().ToLowerInvariant();
+        var subjectPart = string.IsNullOrWhiteSpace(subjectId) ? string.Empty : Uri.EscapeDataString(subjectId.Trim().ToLowerInvariant());
+        var tenantPart = string.IsNullOrWhiteSpace(tenantId) ? string.Empty : Uri.EscapeDataString(tenantId.Trim().ToLowerInvariant());
+        var productPart = string.IsNullOrWhiteSpace(productKey) ? string.Empty : Uri.EscapeDataString(productKey.Trim().ToLowerInvariant());
         return $"entitlements:{subjectPart}:{tenantPart}:{productPart}";
     }
 }

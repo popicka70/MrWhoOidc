@@ -35,7 +35,9 @@ internal sealed class Argon2PasswordHasher(ILogger<Argon2PasswordHasher>? logger
                 Threads = 1,
                 Password = passwordBytes,
                 Salt = RandomNumberGenerator.GetBytes(SaltSize),
-                HashLength = HashSize
+                HashLength = HashSize,
+                ClearPassword = true,
+                ClearSecret = true
             };
 
             // Reuses the rented buffer (reset with this request's inputs) instead of
@@ -53,28 +55,24 @@ internal sealed class Argon2PasswordHasher(ILogger<Argon2PasswordHasher>? logger
     {
         if (string.IsNullOrEmpty(hash)) return false;
 
-        return Argon2VerificationGate.TryVerify(
-            logger,
-            "password_verify",
-            memory => VerifyCore(password, hash, memory));
-    }
-
-    private static bool VerifyCore(string password, string hash, Argon2Memory memory)
-    {
         var idx = hash.IndexOf(':');
         if (idx < 0) return false;
 
         var version = hash[..idx];
         var rest = hash[(idx + 1)..];
 
-        if (version == "v2")
-        {
-            return VerifyV2(password, rest, memory);
-        }
-
         if (version == "v1")
         {
+            // Legacy PBKDF2 does not use Argon2Memory; avoid holding a 128 MiB Argon2 pool slot.
             return VerifyV1(password, rest);
+        }
+
+        if (version == "v2")
+        {
+            return Argon2VerificationGate.TryVerify(
+                logger,
+                "password_verify",
+                memory => VerifyV2(password, rest, memory));
         }
 
         return false;
@@ -83,15 +81,18 @@ internal sealed class Argon2PasswordHasher(ILogger<Argon2PasswordHasher>? logger
     private static bool VerifyV2(string password, string encodedHash, Argon2Memory memory)
     {
         var passwordBytes = Encoding.UTF8.GetBytes(password);
+        byte[]? expectedHash = null;
         try
         {
             // Load the stored hash's parameters and the candidate password into the rented
-            // buffer, then verify against it — the buffer is reused, not re-allocated.
-            // Argon2.Verify re-decodes the string and compares in fixed time.
+            // buffer once (avoiding Argon2.Verify's duplicate Reset), then hash and compare in fixed time.
             memory.Reset(encodedHash, new Argon2Password(passwordBytes));
-            return Argon2.Verify(encodedHash, memory);
+            expectedHash = memory.Hash.ToArray();
+            using var hasher = new Argon2(memory);
+            var actualHash = hasher.Hash();
+            return Argon2.FixedTimeEquals(expectedHash, actualHash);
         }
-        catch (Exception ex) when (ex is FormatException or ArgumentException)
+        catch (Exception ex) when (ex is FormatException or ArgumentException or OverflowException)
         {
             // Malformed/unparseable stored hash -> treat as non-matching.
             // Unexpected exceptions (e.g. OutOfMemoryException) are allowed to propagate.
@@ -99,6 +100,10 @@ internal sealed class Argon2PasswordHasher(ILogger<Argon2PasswordHasher>? logger
         }
         finally
         {
+            if (expectedHash is not null)
+            {
+                CryptographicOperations.ZeroMemory(expectedHash);
+            }
             CryptographicOperations.ZeroMemory(passwordBytes);
         }
     }

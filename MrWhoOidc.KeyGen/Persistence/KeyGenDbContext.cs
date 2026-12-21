@@ -73,6 +73,9 @@ public class KeyGenDbContext : DbContext
             entity.Property(e => e.CreatedBy)
                 .HasMaxLength(200);
 
+            entity.Property(e => e.RevokedBy)
+                .HasMaxLength(200);
+
             entity.Property(e => e.DownloadCount)
                 .IsRequired()
                 .HasDefaultValue(0);

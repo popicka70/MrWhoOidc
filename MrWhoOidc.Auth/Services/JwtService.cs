@@ -164,7 +164,7 @@ internal sealed class JwtService(ICachedKeyProvider keyProvider, ILogger<JwtServ
             SecurityConstants.JwtAlgorithms.ES384 => SecurityAlgorithms.EcdsaSha384,
             SecurityConstants.JwtAlgorithms.ES512 => SecurityAlgorithms.EcdsaSha512,
 
-            _ => alg
+            _ => throw new NotSupportedException($"Unsupported JWT signing algorithm '{alg}'.")
         };
     }
 }

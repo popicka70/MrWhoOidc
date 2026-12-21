@@ -57,6 +57,7 @@ public static class KeyDownloadEndpoints
     private static async Task<IResult> GetPublicKey(
         string kid,
         [FromServices] KeyGenDbContext context,
+        [FromServices] ILogger<Program> logger,
         HttpContext httpContext)
     {
         try
@@ -102,8 +103,9 @@ public static class KeyDownloadEndpoints
         }
         catch (Exception ex)
         {
+            logger.LogError(ex, "Error retrieving public key metadata for kid {Kid}", kid);
             return Results.Problem(
-                detail: ex.Message,
+                detail: "An internal error occurred while processing your request.",
                 statusCode: StatusCodes.Status500InternalServerError,
                 title: "Internal Server Error");
         }

@@ -68,7 +68,7 @@ public sealed class Argon2Memory
 
     private readonly List<Memory<ulong>> blockMemories = [];
 
-    private readonly SecureArray<byte>? argon2SecureArray;
+    private SecureArray<byte>? argon2SecureArray;
 
     private SecureArray<ulong>? workingSecureArray;
 
@@ -154,6 +154,11 @@ public sealed class Argon2Memory
     public bool InUse { get; private set; }
 
     /// <summary>
+    /// Gets a value indicating whether this instance has been disposed or cleared after a fault.
+    /// </summary>
+    public bool IsDisposed { get; private set; }
+
+    /// <summary>
     /// Gets or sets the policy that determines whether to shrink memory when resetting with a new <see cref="Argon2Config"/>.
     /// </summary>
     public Argon2MemoryPolicy ShrinkMemoryPolicy
@@ -199,7 +204,7 @@ public sealed class Argon2Memory
     /// <remarks>
     /// This gets used and overwritten on every hash.
     /// </remarks>
-    public Memory<byte> Argon2WorkingBuffer { get; }
+    public Memory<byte> Argon2WorkingBuffer { get; private set; }
 
     /// <summary>
     /// Gets the span associated with the final Argon2 hash value.
@@ -413,29 +418,42 @@ public sealed class Argon2Memory
     /// </exception>
     public void Reset(Argon2Config config)
     {
+        if (this.IsDisposed)
+        {
+            throw new ObjectDisposedException(nameof(Argon2Memory));
+        }
+
         if (this.InUse)
         {
             throw new InvalidOperationException("Attempt to reset Argon2Memory currently in use.");
         }
 
-        this.ClearPassword = config.ClearPassword;
-        this.ClearSecret = config.ClearSecret;
-        this.Lanes = config.Lanes;
-        this.MemoryCost = config.MemoryCost;
-        this.Threads = config.Threads;
-        this.TimeCost = config.TimeCost;
-        this.Type = config.Type;
-        this.Version = config.Version;
-        (this.configSecureArray,
-                this.configWorkingBuffer,
-                this.configAssociatedData,
-                this.configHash,
-                this.configKeyIdentifier,
-                this.configPassword,
-                this.configSalt,
-                this.configSecret) =
-            CopyConfig(config, this.configSecureArray, this.configWorkingBuffer, this.secureArrayCall, this.LockMemory, this.shrinkMemoryPolicy);
-        this.ResetNonConfigBuffers(config);
+        try
+        {
+            this.ClearPassword = config.ClearPassword;
+            this.ClearSecret = config.ClearSecret;
+            this.Lanes = config.Lanes;
+            this.MemoryCost = config.MemoryCost;
+            this.Threads = config.Threads;
+            this.TimeCost = config.TimeCost;
+            this.Type = config.Type;
+            this.Version = config.Version;
+            (this.configSecureArray,
+                    this.configWorkingBuffer,
+                    this.configAssociatedData,
+                    this.configHash,
+                    this.configKeyIdentifier,
+                    this.configPassword,
+                    this.configSalt,
+                    this.configSecret) =
+                CopyConfig(config, this.configSecureArray, this.configWorkingBuffer, this.secureArrayCall, this.LockMemory, this.shrinkMemoryPolicy);
+            this.ResetNonConfigBuffers(config);
+        }
+        catch
+        {
+            this.Clear();
+            throw;
+        }
     }
 
     /// <summary>
@@ -453,6 +471,18 @@ public sealed class Argon2Memory
     /// </exception>
     public void Reset(string hash, Argon2Password password)
     {
+        if (this.IsDisposed)
+        {
+            throw new ObjectDisposedException(nameof(Argon2Memory));
+        }
+
+        if (this.InUse)
+        {
+            throw new InvalidOperationException("Attempt to reset Argon2Memory currently in use.");
+        }
+
+        bool clearPassword = this.ClearPassword;
+        bool clearSecret = this.ClearSecret;
         bool newPassword = password.Password.Length > 0;
         bool keepPassword = !newPassword && password.Policy == Argon2ExistingPasswordResetPolicy.Keep;
         byte[] passwordBytes = newPassword
@@ -460,35 +490,59 @@ public sealed class Argon2Memory
             : keepPassword
                 ? this.Password.ToArray()
                 : [];
-
-        this.DecodeString(hash);
-        byte[] expectedHash = this.Hash.ToArray();
-        var config = new Argon2Config
-        {
-            Version = this.Version,
-            Type = this.Type,
-            HashLength = this.HashLength,
-            Password = passwordBytes,
-            Salt = this.Salt.ToArray(),
-            Secret = this.Secret.ToArray(),
-            AssociatedData = this.AssociatedData.ToArray(),
-            KeyIdentifier = this.KeyIdentifier.ToArray(),
-            TimeCost = this.TimeCost,
-            MemoryCost = this.MemoryCost,
-            Lanes = this.Lanes,
-            Threads = this.Threads,
-            SecureArrayCall = this.secureArrayCall,
-        };
+        byte[]? expectedHash = null;
+        Argon2Config? config = null;
 
         try
         {
+            (config, expectedHash) = DecodeExtension.DecodeConfig(hash, this.secureArrayCall);
+            config.Password = passwordBytes;
+            config.Threads = 1;
+            config.ClearPassword = clearPassword;
+            config.ClearSecret = clearSecret;
+
             this.Reset(config);
             expectedHash.CopyTo(this.Hash);
         }
         finally
         {
-            SecureArray.Zero(expectedHash, this.secureArrayCall);
+            if (expectedHash != null)
+            {
+                SecureArray.Zero(expectedHash, this.secureArrayCall);
+            }
+
+            if (config?.Salt != null)
+            {
+                SecureArray.Zero(config.Salt, this.secureArrayCall);
+            }
+
+            if (config?.AssociatedData != null)
+            {
+                SecureArray.Zero(config.AssociatedData, this.secureArrayCall);
+            }
+
+            if (config?.KeyIdentifier != null)
+            {
+                SecureArray.Zero(config.KeyIdentifier, this.secureArrayCall);
+            }
+
             SecureArray.Zero(passwordBytes, this.secureArrayCall);
+        }
+    }
+
+    /// <summary>
+    /// Zeroes configuration working buffer contents (password, secret, salt, hash, and unused tail).
+    /// </summary>
+    public void ClearSensitiveData()
+    {
+        if (this.IsDisposed)
+        {
+            return;
+        }
+
+        if (!this.configWorkingBuffer.IsEmpty)
+        {
+            SecureArray.Zero(this.configWorkingBuffer.Span, this.secureArrayCall);
         }
     }
 
@@ -505,6 +559,11 @@ public sealed class Argon2Memory
     /// </summary>
     public void StartUse()
     {
+        if (this.IsDisposed)
+        {
+            throw new ObjectDisposedException(nameof(Argon2Memory));
+        }
+
         this.InUse = true;
     }
 
@@ -532,12 +591,13 @@ public sealed class Argon2Memory
             LockMemoryPolicy? lockMemory,
             Argon2MemoryPolicy memoryPolicy)
     {
-        int requiredLength = (config.AssociatedData?.Length ?? 0) +
+        int requiredLength = checked(
+            (config.AssociatedData?.Length ?? 0) +
             (config.KeyIdentifier?.Length ?? 0) +
             config.HashLength +
             (config.Password?.Length ?? 0) +
             (config.Salt?.Length ?? 0) +
-            (config.Secret?.Length ?? 0);
+            (config.Secret?.Length ?? 0));
         if (lockMemory.HasValue)
         {
             if (secureArrayCall == null)
@@ -548,6 +608,7 @@ public sealed class Argon2Memory
 
             if (configSecureArray == null || configSecureArray.Buffer.Length < requiredLength || (configSecureArray.Buffer.Length > requiredLength && memoryPolicy == Argon2MemoryPolicy.Shrink))
             {
+                configSecureArray?.Dispose();
                 configSecureArray = SecureArray<byte>.Create(requiredLength, secureArrayCall, lockMemory.Value);
             }
 
@@ -563,8 +624,18 @@ public sealed class Argon2Memory
 
             if (configWorkingBuffer.Length < requiredLength || (configWorkingBuffer.Length > requiredLength && memoryPolicy == Argon2MemoryPolicy.Shrink))
             {
+                if (!configWorkingBuffer.IsEmpty)
+                {
+                    SecureArray.Zero(configWorkingBuffer.Span, secureArrayCall);
+                }
+
                 configWorkingBuffer = new Memory<byte>(new byte[requiredLength]);
             }
+        }
+
+        if (!configWorkingBuffer.IsEmpty)
+        {
+            SecureArray.Zero(configWorkingBuffer.Span, secureArrayCall);
         }
 
         int configLength = 0;
@@ -631,36 +702,43 @@ public sealed class Argon2Memory
         }
 
         LockMemoryPolicy lockMemory = this.LockMemory.Value;
-        if (this.FillMemoryBlocksWorkingBufferLength != config.WorkingBufferLength)
-        {
-            if ((this.ShrinkMemoryPolicy == Argon2MemoryPolicy.Shrink && this.FillMemoryBlocksWorkingBufferLength > config.WorkingBufferLength) || this.fillMemoryBlocksWorkingBuffer.Length < config.WorkingBufferLength)
-            {
-                this.workingSecureArray = SecureArray<ulong>.Create(config.WorkingBufferLength, this.secureArrayCall, lockMemory);
-                this.fillMemoryBlocksWorkingBuffer = new Memory<ulong>(this.workingSecureArray.Buffer);
-            }
-
-            this.FillMemoryBlocksWorkingBufferLength = config.WorkingBufferLength;
-        }
-
-        var currentMemoryBlockCount = this.blockMemories.Aggregate(0UL, (sum, m) => sum + (ulong)(m.Length / Argon2.QwordsInBlock));
-        if (requiredMemoryBlockCount > currentMemoryBlockCount && this.ShrinkMemoryPolicy == Argon2MemoryPolicy.Shrink)
-        {
-            var remainingMemoryBlockCount = currentMemoryBlockCount;
-            while (true)
-            {
-                var lastMemoryBlockCount = (ulong)(this.blockMemories[this.blockMemories.Count - 1].Length / Argon2.QwordsInBlock);
-                if (remainingMemoryBlockCount - lastMemoryBlockCount < requiredMemoryBlockCount)
-                {
-                    break;
-                }
-
-                this.blockSecureArrays.RemoveAt(this.blockSecureArrays.Count - 1);
-                this.blockMemories.RemoveAt(this.blockMemories.Count - 1);
-            }
-        }
-
+        SecureArray<ulong>? lastSecureArray = null;
         try
         {
+            if (this.FillMemoryBlocksWorkingBufferLength != config.WorkingBufferLength)
+            {
+                if ((this.ShrinkMemoryPolicy == Argon2MemoryPolicy.Shrink && this.FillMemoryBlocksWorkingBufferLength > config.WorkingBufferLength) || this.fillMemoryBlocksWorkingBuffer.Length < config.WorkingBufferLength)
+                {
+                    var oldWorking = this.workingSecureArray;
+                    this.workingSecureArray = null;
+                    this.fillMemoryBlocksWorkingBuffer = Memory<ulong>.Empty;
+                    oldWorking?.Dispose();
+                    this.workingSecureArray = SecureArray<ulong>.Create(config.WorkingBufferLength, this.secureArrayCall, lockMemory);
+                    this.fillMemoryBlocksWorkingBuffer = new Memory<ulong>(this.workingSecureArray.Buffer);
+                }
+
+                this.FillMemoryBlocksWorkingBufferLength = config.WorkingBufferLength;
+            }
+
+            var currentMemoryBlockCount = this.blockMemories.Aggregate(0UL, (sum, m) => sum + (ulong)(m.Length / Argon2.QwordsInBlock));
+            if (requiredMemoryBlockCount < currentMemoryBlockCount && this.ShrinkMemoryPolicy == Argon2MemoryPolicy.Shrink)
+            {
+                var remainingMemoryBlockCount = currentMemoryBlockCount;
+                while (this.blockMemories.Count > 0)
+                {
+                    var tailMemoryBlockCount = (ulong)(this.blockMemories[this.blockMemories.Count - 1].Length / Argon2.QwordsInBlock);
+                    if (remainingMemoryBlockCount - tailMemoryBlockCount < requiredMemoryBlockCount)
+                    {
+                        break;
+                    }
+
+                    this.blockSecureArrays[this.blockSecureArrays.Count - 1].Dispose();
+                    this.blockSecureArrays.RemoveAt(this.blockSecureArrays.Count - 1);
+                    this.blockMemories.RemoveAt(this.blockMemories.Count - 1);
+                    remainingMemoryBlockCount -= tailMemoryBlockCount;
+                }
+            }
+
             var fullMemoriesCount = requiredMemoryBlockCount / CsharpMaxBlocksPerArray;
             var lastMemoryBlockCount = (int)(requiredMemoryBlockCount % CsharpMaxBlocksPerArray);
             if (lastMemoryBlockCount == 0)
@@ -679,7 +757,7 @@ public sealed class Argon2Memory
                 this.blockMemories.Add(this.blockSecureArrays[0].Buffer);
             }
 
-            var lastSecureArray = this.blockSecureArrays[this.blockSecureArrays.Count - 1];
+            lastSecureArray = this.blockSecureArrays[this.blockSecureArrays.Count - 1];
             this.blockSecureArrays.RemoveAt(this.blockSecureArrays.Count - 1);
             this.blockMemories.RemoveAt(this.blockMemories.Count - 1);
 
@@ -695,6 +773,9 @@ public sealed class Argon2Memory
 
             if (lastMemoryBlockCount > lastSecureArray.Buffer.Length / Argon2.QwordsInBlock)
             {
+                var oldLast = lastSecureArray;
+                lastSecureArray = null;
+                oldLast.Dispose();
                 lastSecureArray = SecureArray<ulong>.Create(
                     lastMemoryBlockCount * Argon2.QwordsInBlock,
                     this.secureArrayCall,
@@ -703,10 +784,12 @@ public sealed class Argon2Memory
 
             this.blockSecureArrays.Add(lastSecureArray);
             this.blockMemories.Add(lastSecureArray.Buffer);
+            lastSecureArray = null;
             this.Blocks = new Blocks(this.blockMemories);
         }
         catch (OutOfMemoryException e)
         {
+            lastSecureArray?.Dispose();
             this.Blocks = new Blocks(Array.Empty<Memory<ulong>>());
             int memoryCount = this.blockMemories.Count;
 
@@ -722,6 +805,7 @@ public sealed class Argon2Memory
         }
         catch (Exception)
         {
+            lastSecureArray?.Dispose();
             this.Blocks = new Blocks(Array.Empty<Memory<ulong>>());
 
             // be nice, clear allocated memory that will never be used sooner rather than later
@@ -749,10 +833,10 @@ public sealed class Argon2Memory
         // | Memory (2GB)                      | Memory (2GB)
         // +-----------------------------------+--------------------------------
         var currentMemoryBlockCount = this.blockMemories.Aggregate(0UL, (sum, m) => sum + (ulong)(m.Length / Argon2.QwordsInBlock));
-        if (requiredMemoryBlockCount > currentMemoryBlockCount && this.ShrinkMemoryPolicy == Argon2MemoryPolicy.Shrink)
+        if (requiredMemoryBlockCount < currentMemoryBlockCount && this.ShrinkMemoryPolicy == Argon2MemoryPolicy.Shrink)
         {
             var remainingMemoryBlockCount = currentMemoryBlockCount;
-            while (true)
+            while (this.blockMemories.Count > 0)
             {
                 var lastMemoryBlockCount = (ulong)(this.blockMemories[this.blockMemories.Count - 1].Length / Argon2.QwordsInBlock);
                 if (remainingMemoryBlockCount - lastMemoryBlockCount < requiredMemoryBlockCount)
@@ -761,6 +845,7 @@ public sealed class Argon2Memory
                 }
 
                 this.blockMemories.RemoveAt(this.blockMemories.Count - 1);
+                remainingMemoryBlockCount -= lastMemoryBlockCount;
             }
         }
 
@@ -823,15 +908,53 @@ public sealed class Argon2Memory
     private void Clear()
     {
         this.blockSecureArrays.ForEach(m => m.Dispose());
-        this.workingSecureArray?.Dispose();
-        this.argon2SecureArray?.Dispose();
+        if (this.workingSecureArray != null)
+        {
+            this.workingSecureArray.Dispose();
+            this.workingSecureArray = null;
+        }
+        else if (!this.fillMemoryBlocksWorkingBuffer.IsEmpty)
+        {
+            SecureArray.Zero(this.fillMemoryBlocksWorkingBuffer.Span, this.secureArrayCall);
+        }
+
+        if (this.argon2SecureArray != null)
+        {
+            this.argon2SecureArray.Dispose();
+            this.argon2SecureArray = null;
+        }
+        else if (!this.Argon2WorkingBuffer.IsEmpty)
+        {
+            SecureArray.Zero(this.Argon2WorkingBuffer.Span, this.secureArrayCall);
+        }
+
         this.blockSecureArrays.Clear();
         this.blockMemories.Clear();
-        this.configSecureArray?.Dispose();
+        this.Blocks = new Blocks(Array.Empty<Memory<ulong>>());
+        if (this.configSecureArray != null)
+        {
+            this.configSecureArray.Dispose();
+            this.configSecureArray = null;
+        }
+        else if (!this.configWorkingBuffer.IsEmpty)
+        {
+            SecureArray.Zero(this.configWorkingBuffer.Span, this.secureArrayCall);
+        }
+
+        this.fillMemoryBlocksWorkingBuffer = Memory<ulong>.Empty;
+        this.Argon2WorkingBuffer = Memory<byte>.Empty;
+        this.configWorkingBuffer = Memory<byte>.Empty;
+        this.configAssociatedData = default;
+        this.configKeyIdentifier = default;
+        this.configHash = default;
+        this.configPassword = default;
+        this.configSalt = default;
+        this.configSecret = default;
         this.FillMemoryBlocksWorkingBufferLength = 0;
         this.BlockCount = 0;
         this.SegmentBlockCount = 0;
         this.LaneBlockCount = 0;
+        this.IsDisposed = true;
     }
 
     private record struct ConfigAssociatedData(int Offset, int Length);

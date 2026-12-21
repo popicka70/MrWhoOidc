@@ -172,53 +172,66 @@ public sealed partial class Argon2
                 .Select(i => buf.Slice(i * threadWorkingBufferSize, threadWorkingBufferSize))
                 .ToArray();
 
-            for (var passNumber = 0; passNumber < this.memory.TimeCost; ++passNumber)
+            var exceptionHolder = new ExceptionHolder();
+            try
             {
-                for (var sliceNumber = 0; sliceNumber < SyncPointCount; ++sliceNumber)
+                for (var passNumber = 0; passNumber < this.memory.TimeCost; ++passNumber)
                 {
-                    var laneNumber = 0;
-                    int remaining = this.memory.Lanes;
-                    for (; laneNumber < waitHandles.Length && laneNumber < this.memory.Lanes; ++laneNumber)
+                    for (var sliceNumber = 0; sliceNumber < SyncPointCount; ++sliceNumber)
                     {
-                        ThreadPool.QueueUserWorkItem(
-                            fs =>
+                        var laneNumber = 0;
+                        int remaining = this.memory.Lanes;
+                        for (; laneNumber < waitHandles.Length && laneNumber < this.memory.Lanes; ++laneNumber)
+                        {
+                            this.QueueFillSegment(
+                                new FillState(
+                                    new Position { Pass = passNumber, Lane = laneNumber, Slice = sliceNumber, Index = 0 },
+                                    workingBuffers[laneNumber],
+                                    (AutoResetEvent)waitHandles[laneNumber],
+                                    exceptionHolder),
+                                ref remaining);
+                        }
+
+                        while (laneNumber < this.memory.Lanes)
+                        {
+                            int i = WaitHandle.WaitAny(waitHandles);
+                            --remaining;
+                            if (exceptionHolder.Exception is not null)
                             {
-#pragma warning disable CS8600 // Converting null literal or possible null value to non-nullable type.
-#pragma warning disable CS8602 // Dereference of a possibly null reference.
-                                this.FillSegment(((FillState)fs).Position, ((FillState)fs).Buf.Span);
-                                ((FillState)fs).Are.Set();
-#pragma warning restore CS8602 // Dereference of a possibly null reference.
-#pragma warning restore CS8600 // Converting null literal or possible null value to non-nullable type.
-                            },
-                            new FillState(new Position { Pass = passNumber, Lane = laneNumber, Slice = sliceNumber, Index = 0 }, workingBuffers[laneNumber], (AutoResetEvent)waitHandles[laneNumber]));
+                                break;
+                            }
+
+                            this.QueueFillSegment(
+                                new FillState(
+                                    new Position { Pass = passNumber, Lane = laneNumber, Slice = sliceNumber, Index = 0 },
+                                    workingBuffers[i],
+                                    (AutoResetEvent)waitHandles[i],
+                                    exceptionHolder),
+                                ref remaining);
+                            ++laneNumber;
+                        }
+
+                        while (remaining > 0)
+                        {
+                            _ = WaitHandle.WaitAny(waitHandles);
+                            --remaining;
+                        }
+
+                        if (exceptionHolder.Exception is { } captured)
+                        {
+                            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(captured).Throw();
+                        }
                     }
 
-                    while (laneNumber < this.memory.Lanes)
-                    {
-                        int i = WaitHandle.WaitAny(waitHandles);
-                        --remaining;
-                        ThreadPool.QueueUserWorkItem(
-                            fs =>
-                            {
-#pragma warning disable CS8600 // Converting null literal or possible null value to non-nullable type.
-#pragma warning disable CS8602 // Dereference of a possibly null reference.
-                                this.FillSegment(((FillState)fs).Position, ((FillState)fs).Buf.Span);
-                                ((FillState)fs).Are.Set();
-#pragma warning restore CS8602 // Dereference of a possibly null reference.
-#pragma warning restore CS8600 // Converting null literal or possible null value to non-nullable type.
-                            },
-                            new FillState(new Position { Pass = passNumber, Lane = laneNumber, Slice = sliceNumber, Index = 0 }, workingBuffers[i], (AutoResetEvent)waitHandles[i]));
-                        ++laneNumber;
-                    }
-
-                    while (remaining > 0)
-                    {
-                        _ = WaitHandle.WaitAny(waitHandles);
-                        --remaining;
-                    }
+                    InternalKat(this, passNumber);
                 }
-
-                InternalKat(this, passNumber);
+            }
+            finally
+            {
+                foreach (var waitHandle in waitHandles)
+                {
+                    waitHandle.Dispose();
+                }
             }
         }
         else
@@ -452,12 +465,60 @@ public sealed partial class Argon2
         public int Index { get; set; }
     }
 
-    private sealed class FillState(Position position, Memory<ulong> buf, AutoResetEvent are)
+    private void QueueFillSegment(FillState state, ref int remaining)
+    {
+        try
+        {
+            ThreadPool.QueueUserWorkItem(
+                fs =>
+                {
+                    var fillState = (FillState)fs!;
+                    try
+                    {
+                        this.FillSegment(fillState.Position, fillState.Buf.Span);
+                    }
+                    catch (Exception ex)
+                    {
+                        fillState.ExceptionHolder.Capture(ex);
+                    }
+                    finally
+                    {
+                        try
+                        {
+                            fillState.Are.Set();
+                        }
+                        catch (ObjectDisposedException)
+                        {
+                            // Wait handles are only disposed after all queued work completes.
+                        }
+                    }
+                },
+                state);
+        }
+        catch (Exception ex)
+        {
+            --remaining;
+            state.ExceptionHolder.Capture(ex);
+        }
+    }
+
+    private sealed class ExceptionHolder
+    {
+        private Exception? exception;
+
+        public Exception? Exception => Volatile.Read(ref this.exception);
+
+        public void Capture(Exception ex) => Interlocked.CompareExchange(ref this.exception, ex, null);
+    }
+
+    private sealed class FillState(Position position, Memory<ulong> buf, AutoResetEvent are, ExceptionHolder exceptionHolder)
     {
         public Position Position { get; } = position;
 
         public Memory<ulong> Buf { get; } = buf;
 
         public AutoResetEvent Are { get; } = are;
+
+        public ExceptionHolder ExceptionHolder { get; } = exceptionHolder;
     }
 }

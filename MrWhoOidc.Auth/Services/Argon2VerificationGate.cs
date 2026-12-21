@@ -95,13 +95,19 @@ internal static class Argon2VerificationGate
         var memory = Rent(logger, reason) ?? throw new InvalidOperationException(
             "Argon2 operation capacity exhausted; retry later.");
 
+        var faulted = false;
         try
         {
             return hash(memory);
         }
+        catch
+        {
+            faulted = true;
+            throw;
+        }
         finally
         {
-            Return(memory);
+            Return(memory, discard: faulted || memory.IsDisposed);
         }
     }
 
@@ -113,13 +119,19 @@ internal static class Argon2VerificationGate
             return fallback;
         }
 
+        var faulted = false;
         try
         {
             return action(memory);
         }
+        catch
+        {
+            faulted = true;
+            throw;
+        }
         finally
         {
-            Return(memory);
+            Return(memory, discard: faulted || memory.IsDisposed);
         }
     }
 
@@ -170,8 +182,20 @@ internal static class Argon2VerificationGate
         }
     }
 
-    private static void Return(Argon2Memory memory)
+    private static void Return(Argon2Memory memory, bool discard)
     {
+        if (discard)
+        {
+            memory.Dispose();
+            lock (Sync)
+            {
+                Created--;
+                Monitor.Pulse(Sync);
+            }
+            return;
+        }
+
+        memory.ClearSensitiveData();
         lock (Sync)
         {
             Idle.Enqueue(memory);
@@ -195,6 +219,8 @@ internal static class Argon2VerificationGate
             Lanes = 4,
             Threads = 1,
             HashLength = 256 / 8,
+            ClearPassword = true,
+            ClearSecret = true,
         };
 
         return new Argon2Memory(config, Argon2MemoryPolicy.NoShrink, LockMemoryPolicy.BestEffort);

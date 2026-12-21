@@ -69,9 +69,10 @@ internal sealed class LicenseValidator : ILicenseValidator
             return Task.FromResult(LicenseValidationResult.InvalidFormat());
         }
 
+        List<IDisposable>? disposables = null;
         try
         {
-            var parameters = CreateValidationParameters();
+            var parameters = CreateValidationParametersWithDisposables(out disposables);
             var principal = _tokenHandler.ValidateToken(licenseKey, parameters, out var validatedToken);
 
             if (validatedToken is not JwtSecurityToken jwt)
@@ -113,6 +114,10 @@ internal sealed class LicenseValidator : ILicenseValidator
             _logger.LogError(ex, "Unexpected error validating license token signature.");
             return Task.FromResult(LicenseValidationResult.Failure("validation_error", "Unexpected error validating license."));
         }
+        finally
+        {
+            DisposeAll(disposables);
+        }
     }
 
     public Task<LicenseInfo?> ParseLicenseAsync(string licenseKey, CancellationToken cancellationToken = default)
@@ -124,12 +129,13 @@ internal sealed class LicenseValidator : ILicenseValidator
             return Task.FromResult<LicenseInfo?>(null);
         }
 
+        List<IDisposable>? disposables = null;
         try
         {
             // Stored licenses are re-verified on every load: a row tampered with in the database (or
             // signed by a key that is no longer trusted) must not grant features. Lifetime is left to
             // ValidateBusinessRulesAsync so the configured grace period still applies.
-            var parameters = CreateValidationParameters();
+            var parameters = CreateValidationParametersWithDisposables(out disposables);
             parameters.ValidateLifetime = false;
             var principal = _tokenHandler.ValidateToken(licenseKey, parameters, out var validatedToken);
             if (validatedToken is not JwtSecurityToken token)
@@ -150,6 +156,10 @@ internal sealed class LicenseValidator : ILicenseValidator
         {
             _logger.LogWarning(ex, "License token failed signature verification; ignoring it.");
             return Task.FromResult<LicenseInfo?>(null);
+        }
+        finally
+        {
+            DisposeAll(disposables);
         }
     }
 
@@ -222,7 +232,7 @@ internal sealed class LicenseValidator : ILicenseValidator
 
         if (licenseInfo.TierEnum != LicenseTier.Community && !string.IsNullOrWhiteSpace(_options.PlatformIssuer))
         {
-            if (licenseInfo.AllowedIssuers.Count > 0 && !licenseInfo.AllowedIssuers.Any(allowed => IsIssuerMatch(allowed, _options.PlatformIssuer)))
+            if (licenseInfo.AllowedIssuers.Count == 0 || !licenseInfo.AllowedIssuers.Any(allowed => IsIssuerMatch(allowed, _options.PlatformIssuer)))
             {
                 _logger.LogWarning("License does not allow issuer {Issuer}.", _options.PlatformIssuer);
                 return Task.FromResult(LicenseValidationResult.Failure("invalid_issuer", $"License does not allow issuer '{_options.PlatformIssuer}'."));
@@ -264,10 +274,15 @@ internal sealed class LicenseValidator : ILicenseValidator
     };
 
     private TokenValidationParameters CreateValidationParameters()
+        => CreateValidationParametersWithDisposables(out _);
+
+    private TokenValidationParameters CreateValidationParametersWithDisposables(out List<IDisposable> disposables)
     {
-        var keys = CreateSigningKeys();
+        disposables = new List<IDisposable>();
+        var keys = CreateSigningKeys(disposables);
         if (keys.Count == 0)
         {
+            DisposeAll(disposables);
             throw new InvalidOperationException("Licensing public key is not configured.");
         }
 
@@ -298,37 +313,46 @@ internal sealed class LicenseValidator : ILicenseValidator
             ValidateLifetime = true,
             ClockSkew = ClockSkew,
             RequireExpirationTime = true,
-            ValidAlgorithms = new[] { SecurityAlgorithms.EcdsaSha256 }
+            ValidAlgorithms = new[] { SecurityAlgorithms.EcdsaSha256 },
+            CryptoProviderFactory = new CryptoProviderFactory { CacheSignatureProviders = false }
         };
     }
 
-    private List<SecurityKey> CreateSigningKeys()
+    private List<SecurityKey> CreateSigningKeys(List<IDisposable> disposables)
     {
         var keys = new List<SecurityKey>();
 
-        var primaryPem = ResolvePrimaryPublicKeyPem();
-        if (!string.IsNullOrWhiteSpace(primaryPem))
+        try
         {
-            keys.AddRange(CreateKnownKidKeys(primaryPem));
+            var primaryPem = ResolvePrimaryPublicKeyPem();
+            if (!string.IsNullOrWhiteSpace(primaryPem))
+            {
+                keys.AddRange(CreateKnownKidKeys(primaryPem, disposables));
+            }
+
+            AddKeysFromJwks(keys, _options.PrimaryJwksJson, "primary");
+
+            if (!string.IsNullOrWhiteSpace(_options.AdditionalPublicKeyPem))
+            {
+                _logger.LogInformation(
+                    "Additional licensing public key configured; adding {Count} extra signing keys.",
+                    KnownKeyIds.Length);
+                keys.AddRange(CreateKnownKidKeys(_options.AdditionalPublicKeyPem, disposables));
+            }
+            else
+            {
+                _logger.LogDebug("No additional licensing public key configured.");
+            }
+
+            AddKeysFromJwks(keys, _options.AdditionalJwksJson, "additional");
+
+            return keys;
         }
-
-        AddKeysFromJwks(keys, _options.PrimaryJwksJson, "primary");
-
-        if (!string.IsNullOrWhiteSpace(_options.AdditionalPublicKeyPem))
+        catch
         {
-            _logger.LogInformation(
-                "Additional licensing public key configured; adding {Count} extra signing keys.",
-                KnownKeyIds.Length);
-            keys.AddRange(CreateKnownKidKeys(_options.AdditionalPublicKeyPem));
+            DisposeAll(disposables);
+            throw;
         }
-        else
-        {
-            _logger.LogDebug("No additional licensing public key configured.");
-        }
-
-        AddKeysFromJwks(keys, _options.AdditionalJwksJson, "additional");
-
-        return keys;
     }
 
     private string? ResolvePrimaryPublicKeyPem()
@@ -359,13 +383,30 @@ internal sealed class LicenseValidator : ILicenseValidator
         return null;
     }
 
-    private static IEnumerable<SecurityKey> CreateKnownKidKeys(string publicKeyPem)
+    private static IEnumerable<SecurityKey> CreateKnownKidKeys(string publicKeyPem, List<IDisposable> disposables)
     {
-        return KnownKeyIds.Select(kid =>
+        var keys = new List<SecurityKey>(KnownKeyIds.Length);
+        foreach (var kid in KnownKeyIds)
         {
             var ecdsa = CreateEcdsaFromPem(publicKeyPem);
-            return (SecurityKey)new ECDsaSecurityKey(ecdsa) { KeyId = kid };
-        });
+            disposables.Add(ecdsa);
+            keys.Add(new ECDsaSecurityKey(ecdsa) { KeyId = kid });
+        }
+
+        return keys;
+    }
+
+    private static void DisposeAll(List<IDisposable>? disposables)
+    {
+        if (disposables is null)
+        {
+            return;
+        }
+
+        foreach (var d in disposables)
+        {
+            d.Dispose();
+        }
     }
 
     private void AddKeysFromJwks(List<SecurityKey> keys, string? jwksJson, string label)
@@ -741,8 +782,12 @@ internal sealed class LicenseValidator : ILicenseValidator
         if (Uri.TryCreate(allowedPattern, UriKind.Absolute, out var allowedUri) &&
             Uri.TryCreate(actualIssuer, UriKind.Absolute, out var actualUri))
         {
+            var allowedPath = allowedUri.AbsolutePath.TrimEnd('/');
+            var actualPath = actualUri.AbsolutePath.TrimEnd('/');
             return string.Equals(allowedUri.Scheme, actualUri.Scheme, StringComparison.OrdinalIgnoreCase) &&
-                   string.Equals(allowedUri.Host, actualUri.Host, StringComparison.OrdinalIgnoreCase);
+                   string.Equals(allowedUri.Host, actualUri.Host, StringComparison.OrdinalIgnoreCase) &&
+                   allowedUri.Port == actualUri.Port &&
+                   string.Equals(allowedPath, actualPath, StringComparison.Ordinal);
         }
 
         return false;
@@ -803,54 +848,117 @@ internal sealed class LicenseValidator : ILicenseValidator
                 $"Sublicense contains features not available in platform license: {featureList}"));
         }
 
-        // Sublicense limits cannot exceed platform limits
-        foreach (var (limitKey, sublicenseValue) in sublicense.Limits)
+        // Sublicense tier cannot exceed platform license tier
+        if (sublicense.TierEnum > platformLicense.TierEnum)
         {
-            if (!platformLicense.Limits.TryGetValue(limitKey, out var platformValue))
+            _logger.LogWarning(
+                "Sublicense validation failed: tier '{SublicenseTier}' exceeds platform tier '{PlatformTier}'.",
+                sublicense.Tier,
+                platformLicense.Tier);
+            return Task.FromResult(LicenseValidationResult.Failure(
+                "sublicense_tier_exceeds_platform",
+                $"Sublicense tier '{sublicense.Tier}' cannot exceed platform license tier '{platformLicense.Tier}'."));
+        }
+
+        // Sublicense limits cannot exceed platform limits (including effective tier defaults)
+        var platformDefaults = LicenseDefaultLimits.GetDefaults(platformLicense.TierEnum);
+        var sublicenseDefaults = LicenseDefaultLimits.GetDefaults(sublicense.TierEnum);
+        var allLimitKeys = new HashSet<string>(platformLicense.Limits.Keys, StringComparer.OrdinalIgnoreCase);
+        allLimitKeys.UnionWith(sublicense.Limits.Keys);
+        allLimitKeys.UnionWith(platformDefaults.Keys);
+        allLimitKeys.UnionWith(sublicenseDefaults.Keys);
+
+        foreach (var limitKey in allLimitKeys)
+        {
+            var hasExplicitPlatform = platformLicense.Limits.TryGetValue(limitKey, out var explicitPlatformValue);
+            var hasExplicitSublicense = sublicense.Limits.TryGetValue(limitKey, out var explicitSublicenseValue);
+
+            if (hasExplicitSublicense)
             {
-                // If platform doesn't define this limit, sublicense cannot define it either
-                // unless it's restricting (value > 0 means limited, -1 means unlimited)
-                if (sublicenseValue < 0)
+                if (!hasExplicitPlatform)
+                {
+                    if (explicitSublicenseValue < 0)
+                    {
+                        _logger.LogWarning(
+                            "Sublicense validation failed: limit '{LimitKey}' set to unlimited but not defined in platform license.",
+                            limitKey);
+                        return Task.FromResult(LicenseValidationResult.Failure(
+                            "sublicense_limit_exceeds_platform",
+                            $"Sublicense limit '{limitKey}' cannot be unlimited when not defined in platform license."));
+                    }
+
+                    if (platformDefaults.TryGetValue(limitKey, out var platformDefault)
+                        && platformDefault != -1
+                        && explicitSublicenseValue > platformDefault)
+                    {
+                        _logger.LogWarning(
+                            "Sublicense validation failed: limit '{LimitKey}' value {SublicenseValue} exceeds platform default limit {PlatformValue}.",
+                            limitKey,
+                            explicitSublicenseValue,
+                            platformDefault);
+                        return Task.FromResult(LicenseValidationResult.Failure(
+                            "sublicense_limit_exceeds_platform",
+                            $"Sublicense limit '{limitKey}' ({explicitSublicenseValue}) cannot exceed platform license limit ({platformDefault})."));
+                    }
+
+                    continue;
+                }
+
+                if (explicitPlatformValue == -1)
+                {
+                    continue;
+                }
+
+                if (explicitSublicenseValue == -1)
                 {
                     _logger.LogWarning(
-                        "Sublicense validation failed: limit '{LimitKey}' set to unlimited but not defined in platform license.",
-                        limitKey);
+                        "Sublicense validation failed: limit '{LimitKey}' set to unlimited but platform limit is {PlatformValue}.",
+                        limitKey,
+                        explicitPlatformValue);
                     return Task.FromResult(LicenseValidationResult.Failure(
                         "sublicense_limit_exceeds_platform",
-                        $"Sublicense limit '{limitKey}' cannot be unlimited when not defined in platform license."));
+                        $"Sublicense limit '{limitKey}' cannot be unlimited when platform license has limit of {explicitPlatformValue}."));
                 }
+
+                if (explicitSublicenseValue > explicitPlatformValue)
+                {
+                    _logger.LogWarning(
+                        "Sublicense validation failed: limit '{LimitKey}' value {SublicenseValue} exceeds platform limit {PlatformValue}.",
+                        limitKey,
+                        explicitSublicenseValue,
+                        explicitPlatformValue);
+                    return Task.FromResult(LicenseValidationResult.Failure(
+                        "sublicense_limit_exceeds_platform",
+                        $"Sublicense limit '{limitKey}' ({explicitSublicenseValue}) cannot exceed platform license limit ({explicitPlatformValue})."));
+                }
+
                 continue;
             }
 
-            // Platform has unlimited (-1), sublicense can have any value
-            if (platformValue == -1)
+            // Sublicense omits this limit, so runtime enforcement falls back to the sublicense tier default.
+            if (!sublicenseDefaults.TryGetValue(limitKey, out var effectiveSublicenseDefault))
             {
                 continue;
             }
 
-            // Sublicense requests unlimited but platform has a limit
-            if (sublicenseValue == -1)
-            {
-                _logger.LogWarning(
-                    "Sublicense validation failed: limit '{LimitKey}' set to unlimited but platform limit is {PlatformValue}.",
-                    limitKey,
-                    platformValue);
-                return Task.FromResult(LicenseValidationResult.Failure(
-                    "sublicense_limit_exceeds_platform",
-                    $"Sublicense limit '{limitKey}' cannot be unlimited when platform license has limit of {platformValue}."));
-            }
+            long? effectivePlatformLimit = hasExplicitPlatform
+                ? explicitPlatformValue
+                : platformDefaults.TryGetValue(limitKey, out var platformDefaultValue)
+                    ? platformDefaultValue
+                    : null;
 
-            // Sublicense limit exceeds platform limit
-            if (sublicenseValue > platformValue)
+            if (effectivePlatformLimit.HasValue
+                && effectivePlatformLimit.Value != -1
+                && (effectiveSublicenseDefault == -1 || effectiveSublicenseDefault > effectivePlatformLimit.Value))
             {
                 _logger.LogWarning(
-                    "Sublicense validation failed: limit '{LimitKey}' value {SublicenseValue} exceeds platform limit {PlatformValue}.",
+                    "Sublicense validation failed: default limit '{LimitKey}' value {SublicenseValue} exceeds platform limit {PlatformValue}.",
                     limitKey,
-                    sublicenseValue,
-                    platformValue);
+                    effectiveSublicenseDefault,
+                    effectivePlatformLimit.Value);
                 return Task.FromResult(LicenseValidationResult.Failure(
                     "sublicense_limit_exceeds_platform",
-                    $"Sublicense limit '{limitKey}' ({sublicenseValue}) cannot exceed platform license limit ({platformValue})."));
+                    $"Sublicense limit '{limitKey}' ({effectiveSublicenseDefault}) cannot exceed platform license limit ({effectivePlatformLimit.Value})."));
             }
         }
 

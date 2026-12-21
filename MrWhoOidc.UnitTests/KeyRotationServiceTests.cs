@@ -197,6 +197,8 @@ public sealed class KeyRotationServiceTests
         mockKeyStore.Setup(x => x.InvalidatePublicJwksCacheAsync(It.IsAny<Guid>(), It.IsAny<CancellationToken>()))
             .Returns(Task.CompletedTask);
 
+        var mockCachedKeyProvider = new Mock<MrWhoOidc.Auth.Services.KeyManagement.ICachedKeyProvider>();
+
         var mockTenantAccessor = new Mock<ITenantAccessor>();
         mockTenantAccessor.Setup(x => x.CurrentTenant).Returns(new TenantContext
         {
@@ -214,14 +216,21 @@ public sealed class KeyRotationServiceTests
             new TokenLifetimeResolver(),
             mockKeyStore.Object,
             mockTenantAccessor.Object,
-            NullLogger<KeyRotationService>.Instance);
+            NullLogger<KeyRotationService>.Instance,
+            cachedKeyProvider: mockCachedKeyProvider.Object);
 
         await svc.EnsureInitializedAsync();
 
         var encryptionKeys = db.SigningKeys.Where(k => k.Use == "enc").ToList();
         Assert.AreEqual(2, encryptionKeys.Count, "the aged-out encryption key must be replaced by a new one");
         Assert.IsTrue(encryptionKeys.Any(k => k.RetiredAt == null), "the new encryption key is in use");
+        var newEncKey = encryptionKeys.OrderByDescending(k => k.CreatedAt).First();
+        Assert.AreEqual("RSA-OAEP", newEncKey.Alg, "rotated encryption key must use RSA-OAEP, not the signing algorithm");
+        var newEncJwk = new JsonWebKey(newEncKey.JwkJson);
+        Assert.AreEqual("enc", newEncJwk.Use, "rotated encryption JWK must have use='enc'");
+        Assert.AreEqual("RSA-OAEP", newEncJwk.Alg, "rotated encryption JWK must have alg='RSA-OAEP'");
         mockKeyStore.Verify(x => x.InvalidateActiveEncryptionKeyCacheAsync(testTenantId, It.IsAny<CancellationToken>()), Times.AtLeastOnce);
+        mockCachedKeyProvider.Verify(x => x.InvalidateCache(), Times.AtLeastOnce);
     }
 
     [TestMethod]

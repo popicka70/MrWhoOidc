@@ -212,11 +212,19 @@ public sealed class SecureArray<T> : SecureArray, IDisposable
         };
     }
 
+    private bool disposed;
+
     /// <summary>
     /// Zero buffer and release resources.
     /// </summary>
     public void Dispose()
     {
+        if (this.disposed)
+        {
+            return;
+        }
+
+        this.disposed = true;
         this.Cleanup(this.Buffer);
     }
 }

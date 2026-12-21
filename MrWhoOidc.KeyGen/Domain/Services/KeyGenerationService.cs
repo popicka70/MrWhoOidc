@@ -90,9 +90,7 @@ public class KeyGenerationService : IKeyGenerationService
         // Update status
         metadata.Status = "Revoked";
         metadata.RevokedAt = DateTimeOffset.UtcNow;
-
-        // Note: We don't have a RevokedBy field in the entity, but we could add it later
-        // For now, we just log the revocation
+        metadata.RevokedBy = revokedBy;
 
         await _context.SaveChangesAsync();
 
