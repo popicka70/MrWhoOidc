@@ -2,8 +2,10 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.RazorPages;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Hosting;
 using MrWhoOidc.Auth.MultiTenancy;
 using MrWhoOidc.Auth.Persistence;
+using MrWhoOidc.Auth.Services;
 using System.ComponentModel.DataAnnotations;
 
 namespace MrWhoOidc.WebAuth.Pages.Admin;
@@ -14,17 +16,20 @@ public class BrandingModel : PageModel
     private readonly AuthDbContext _db;
     private readonly ITenantAccessor _tenantAccessor;
     private readonly IMultiTenancyOptions _multiTenancyOptions;
+    private readonly IHostEnvironment _environment;
     private readonly ILogger<BrandingModel> _logger;
 
     public BrandingModel(
         AuthDbContext db,
         ITenantAccessor tenantAccessor,
         IMultiTenancyOptions multiTenancyOptions,
+        IHostEnvironment environment,
         ILogger<BrandingModel> logger)
     {
         _db = db;
         _tenantAccessor = tenantAccessor;
         _multiTenancyOptions = multiTenancyOptions;
+        _environment = environment;
         _logger = logger;
     }
 
@@ -131,6 +136,30 @@ public class BrandingModel : PageModel
             _logger.LogWarning("Branding update attempted in single-tenant mode");
             ModelState.AddModelError(string.Empty, "Branding customization is only available in multi-tenant mode.");
             return Page();
+        }
+
+        var allowHttp = _environment.IsDevelopment();
+        if (!TenantBranding.IsValidBrandingUrl(Input.LogoUrl, allowHttp))
+        {
+            ModelState.AddModelError("Input.LogoUrl", allowHttp ? "Logo URL must use http:// or https://." : "Logo URL must use https://.");
+        }
+        if (!TenantBranding.IsValidBrandingUrl(Input.FaviconUrl, allowHttp))
+        {
+            ModelState.AddModelError("Input.FaviconUrl", allowHttp ? "Favicon URL must use http:// or https://." : "Favicon URL must use https://.");
+        }
+        if (!TenantBranding.IsValidBrandingUrl(Input.TermsOfServiceUrl, allowHttp))
+        {
+            ModelState.AddModelError("Input.TermsOfServiceUrl", allowHttp ? "Terms of Service URL must use http:// or https://." : "Terms of Service URL must use https://.");
+        }
+        if (!TenantBranding.IsValidBrandingUrl(Input.PrivacyPolicyUrl, allowHttp))
+        {
+            ModelState.AddModelError("Input.PrivacyPolicyUrl", allowHttp ? "Privacy Policy URL must use http:// or https://." : "Privacy Policy URL must use https://.");
+        }
+
+        var cssError = TenantBranding.ValidateCustomCss(Input.CustomCss);
+        if (cssError is not null)
+        {
+            ModelState.AddModelError("Input.CustomCss", cssError);
         }
 
         if (!ModelState.IsValid)

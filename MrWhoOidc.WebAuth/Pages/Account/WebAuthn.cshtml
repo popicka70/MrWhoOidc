@@ -143,6 +143,7 @@
             </div>
             <div class="modal-body">
                 <form id="registerForm">
+                    @Html.AntiForgeryToken()
                     <div class="mb-3">
                         <label for="friendlyName" class="form-label">Key Name</label>
                         <input type="text" class="form-control" id="friendlyName" 
@@ -292,7 +293,7 @@
                 }
 
                 try {
-                    const response = await fetch(`/api/webauthn/credentials/${credentialId}`, {
+                    const response = await fetch(`/api/webauthn/credentials/${encodeURIComponent(credentialId)}`, {
                         method: 'PATCH',
                         headers: WebAuthnUtils.createHeaders(),
                         body: JSON.stringify({ friendlyName: newName.trim() })
@@ -321,7 +322,7 @@
                 }
 
                 try {
-                    const response = await fetch(`/api/webauthn/credentials/${credentialId}`, {
+                    const response = await fetch(`/api/webauthn/credentials/${encodeURIComponent(credentialId)}`, {
                         method: 'DELETE',
                         headers: WebAuthnUtils.createHeaders()
                     });
@@ -347,25 +348,27 @@
                 return true;
             }
 
-            showProgress(message) {
+            renderStatus(alertClass, iconClass, message) {
                 const statusDiv = document.getElementById('registrationStatus');
-                statusDiv.className = 'alert alert-info';
-                statusDiv.innerHTML = `<i class="ph ph-hourglass-split me-2"></i>${message}`;
+                statusDiv.className = alertClass;
+                statusDiv.textContent = '';
+                const icon = document.createElement('i');
+                icon.className = `${iconClass} me-2`;
+                statusDiv.appendChild(icon);
+                statusDiv.appendChild(document.createTextNode(String(message ?? '')));
                 statusDiv.style.display = 'block';
+            }
+
+            showProgress(message) {
+                this.renderStatus('alert alert-info', 'ph ph-hourglass-split', message);
             }
 
             showError(message) {
-                const statusDiv = document.getElementById('registrationStatus');
-                statusDiv.className = 'alert alert-danger';
-                statusDiv.innerHTML = `<i class="ph ph-warning me-2"></i>${message}`;
-                statusDiv.style.display = 'block';
+                this.renderStatus('alert alert-danger', 'ph ph-warning', message);
             }
 
             showSuccess(message) {
-                const statusDiv = document.getElementById('registrationStatus');
-                statusDiv.className = 'alert alert-success';
-                statusDiv.innerHTML = `<i class="ph ph-check-circle me-2"></i>${message}`;
-                statusDiv.style.display = 'block';
+                this.renderStatus('alert alert-success', 'ph ph-check-circle', message);
             }
 
             hideStatus() {
@@ -376,11 +379,15 @@
                 const container = document.querySelector('.container-fluid') || document.querySelector('.container');
                 const alertDiv = document.createElement('div');
                 alertDiv.className = 'alert alert-warning alert-dismissible fade show';
-                alertDiv.innerHTML = `
-                    <i class="ph ph-warning me-2"></i>
-                    ${message}
-                    <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
-                `;
+                const icon = document.createElement('i');
+                icon.className = 'ph ph-warning me-2';
+                alertDiv.appendChild(icon);
+                alertDiv.appendChild(document.createTextNode(String(message ?? '')));
+                const closeBtn = document.createElement('button');
+                closeBtn.type = 'button';
+                closeBtn.className = 'btn-close';
+                closeBtn.setAttribute('data-bs-dismiss', 'alert');
+                alertDiv.appendChild(closeBtn);
                 container.insertBefore(alertDiv, container.firstChild);
             }
         }

@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.RazorPages;
 using Microsoft.AspNetCore.Mvc.Rendering;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
 using MrWhoOidc.Auth.Persistence;
 using MrWhoOidc.Auth.Services;
@@ -23,7 +24,8 @@ public class EditModel(
     IIdentityProviderValidator validator,
     ITenantAccessor tenantAccessor,
     IMultiTenancyOptions multiTenancyOptions,
-    IOptions<OidcOptions> oidcOptions) : PageModel
+    IOptions<OidcOptions> oidcOptions,
+    IHostEnvironment environment) : PageModel
 {
     [BindProperty]
     public InputModel? Input { get; set; }
@@ -157,6 +159,14 @@ public class EditModel(
         }
 
         await LoadTypesAsync();
+        if (Input is not null)
+        {
+            var allowHttp = environment.IsDevelopment();
+            if (!TenantBranding.IsValidBrandingUrl(Input.LogoUrl, allowHttp))
+            {
+                ModelState.AddModelError("Input.LogoUrl", allowHttp ? "Logo URL must use http:// or https://." : "Logo URL must use https://.");
+            }
+        }
         if (!ModelState.IsValid || Input is null)
             return Page();
 
@@ -641,14 +651,17 @@ public class EditModel(
         public bool AllowRegistration { get; set; } = false;
         public int SortOrder { get; set; } = 0;
 
+        [Url]
         public string? LogoUrl { get; set; }
         public byte[]? LogoData { get; set; }
         public string? ConfigJson { get; set; }
 
         [StringLength(20)]
+        [RegularExpression(@"^#([A-Fa-f0-9]{6}|[A-Fa-f0-9]{3})$", ErrorMessage = "Please enter a valid hex color (e.g., #007bff)")]
         public string? ButtonBackgroundColor { get; set; }
 
         [StringLength(20)]
+        [RegularExpression(@"^#([A-Fa-f0-9]{6}|[A-Fa-f0-9]{3})$", ErrorMessage = "Please enter a valid hex color (e.g., #ffffff)")]
         public string? ButtonTextColor { get; set; }
     }
 }

@@ -314,12 +314,38 @@ internal static class EndpointMappingExtensions
             .RequireRateLimiting("rl-qr-cancel");
 
         // WebAuthn/FIDO2 endpoints
+        static async ValueTask<object?> ValidateWebAuthnAntiforgeryAsync(
+            EndpointFilterInvocationContext context,
+            EndpointFilterDelegate next)
+        {
+            var httpContext = context.HttpContext;
+            var antiforgery = httpContext.RequestServices.GetRequiredService<Microsoft.AspNetCore.Antiforgery.IAntiforgery>();
+            var valid = false;
+            try
+            {
+                valid = await antiforgery.IsRequestValidAsync(httpContext).ConfigureAwait(false);
+            }
+            catch (Microsoft.AspNetCore.Antiforgery.AntiforgeryValidationException)
+            {
+                valid = false;
+            }
+
+            if (!valid)
+            {
+                return Results.Problem(statusCode: StatusCodes.Status400BadRequest, title: "Invalid antiforgery token");
+            }
+
+            return await next(context).ConfigureAwait(false);
+        }
+
         routes.MapPost("/api/webauthn/registration/challenge", (IWebAuthnHandler h, HttpContext ctx) => h.RegistrationChallengeAsync(ctx))
             .RequireAuthorization()
+            .AddEndpointFilter(ValidateWebAuthnAntiforgeryAsync)
             .RequireRateLimiting("rl-authorize");
 
         routes.MapPost("/api/webauthn/registration/complete", (IWebAuthnHandler h, HttpContext ctx) => h.RegistrationCompletionAsync(ctx))
             .RequireAuthorization()
+            .AddEndpointFilter(ValidateWebAuthnAntiforgeryAsync)
             .RequireRateLimiting("rl-authorize");
 
         routes.MapPost("/api/webauthn/authentication/challenge", (IWebAuthnHandler h, HttpContext ctx) => h.AuthenticationChallengeAsync(ctx))
@@ -334,10 +360,12 @@ internal static class EndpointMappingExtensions
 
         routes.MapMethods("/api/webauthn/credentials/{credentialId:guid}", new[] { "PATCH" }, (IWebAuthnHandler h, HttpContext ctx) => h.RenameCredentialAsync(ctx))
             .RequireAuthorization()
+            .AddEndpointFilter(ValidateWebAuthnAntiforgeryAsync)
             .RequireRateLimiting("rl-authorize");
 
         routes.MapDelete("/api/webauthn/credentials/{credentialId:guid}", (IWebAuthnHandler h, HttpContext ctx) => h.RemoveCredentialAsync(ctx))
             .RequireAuthorization()
+            .AddEndpointFilter(ValidateWebAuthnAntiforgeryAsync)
             .RequireRateLimiting("rl-authorize");
 
         // Tenant icon endpoint (public access for display in UI)

@@ -2,10 +2,12 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Hosting;
 using MrWhoOidc.Auth.MultiTenancy;
 using MrWhoOidc.Auth.Persistence;
 using MrWhoOidc.Auth.Services;
 using MrWhoOidc.Auth.Options;
+using MrWhoOidc.Auth.Utils;
 using MrWhoOidc.WebAuth.Handlers;
 
 namespace MrWhoOidc.WebAuth.Services;
@@ -21,6 +23,7 @@ internal sealed class EmailConfirmationWorkflow(
     IEmailSender emailSender,
     IOptions<OidcOptions> oidcOptions,
     IHttpContextAccessor httpContextAccessor,
+    IHostEnvironment environment,
     IMultiTenancyOptions multiTenancyOptions,
     ITenantAccessor tenantAccessor,
     AuthDbContext db,
@@ -60,32 +63,48 @@ internal sealed class EmailConfirmationWorkflow(
 
     private void LogSkipped(EmailConfirmationCreateStatus status, string? email)
     {
+        var emailToken = TokenizeEmail(email);
         switch (status)
         {
             case EmailConfirmationCreateStatus.AlreadyVerified:
-                logger.LogDebug("Email confirmation skipped because address {Email} is already verified", email);
+                logger.LogDebug("Email confirmation skipped because address {EmailHash} is already verified", emailToken);
                 break;
             case EmailConfirmationCreateStatus.EmailMissing:
             case EmailConfirmationCreateStatus.AlternativeMissing:
-                logger.LogDebug("Email confirmation skipped because address was missing for {Email}", email);
+                logger.LogDebug("Email confirmation skipped because address was missing for {EmailHash}", emailToken);
                 break;
             default:
-                logger.LogDebug("Email confirmation skipped for {Email} with status {Status}", email, status);
+                logger.LogDebug("Email confirmation skipped for {EmailHash} with status {Status}", emailToken, status);
                 break;
         }
     }
 
+    private static string TokenizeEmail(string? email)
+        => string.IsNullOrWhiteSpace(email) ? "[empty]" : $"[sha256:{CryptoHelper.ComputeSha256Hex(email.Trim().ToLowerInvariant())[..12]}]";
+
     private async Task<string> BuildConfirmationLinkAsync(Guid tenantId, string token, CancellationToken cancellationToken)
     {
-        var request = httpContextAccessor.HttpContext?.Request;
-        var requestBaseUrl = request is not null && request.Host.HasValue
-            ? $"{request.Scheme}://{request.Host}{request.PathBase}".TrimEnd('/')
-            : null;
+        var configuredBaseUrl =
+            (!string.IsNullOrWhiteSpace(_oidc.PublicBaseUrl) ? _oidc.PublicBaseUrl.TrimEnd('/') : null)
+            ?? (!string.IsNullOrWhiteSpace(_oidc.Issuer) ? _oidc.Issuer.TrimEnd('/') : null);
 
-        var baseUrl = requestBaseUrl
-            ?? (!string.IsNullOrWhiteSpace(_oidc.PublicBaseUrl) ? _oidc.PublicBaseUrl.TrimEnd('/') : null)
-            ?? (!string.IsNullOrWhiteSpace(_oidc.Issuer) ? _oidc.Issuer.TrimEnd('/') : null)
-            ?? "https://localhost:8443";
+        string baseUrl;
+        if (!string.IsNullOrWhiteSpace(configuredBaseUrl))
+        {
+            baseUrl = configuredBaseUrl;
+        }
+        else if (environment.IsDevelopment())
+        {
+            var request = httpContextAccessor.HttpContext?.Request;
+            var requestBaseUrl = request is not null && request.Host.HasValue
+                ? $"{request.Scheme}://{request.Host}{request.PathBase}".TrimEnd('/')
+                : null;
+            baseUrl = requestBaseUrl ?? "https://localhost:8443";
+        }
+        else
+        {
+            throw new InvalidOperationException("Oidc:PublicBaseUrl or Oidc:Issuer must be configured outside Development to build email confirmation links.");
+        }
 
         var tenantSegment = await ResolveTenantSegmentAsync(tenantId, cancellationToken).ConfigureAwait(false);
         var path = string.Concat(tenantSegment, "/account/confirm-email");

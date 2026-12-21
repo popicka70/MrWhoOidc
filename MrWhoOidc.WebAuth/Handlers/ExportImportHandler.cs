@@ -27,6 +27,8 @@ public static class ExportImportHandler
     /// The detail of a failed export or import. The global ProblemDetails policy replaces the detail of a 5xx
     /// outside development, so the explicit error paths must not echo an exception message either.
     /// </summary>
+    private const int MaxManifestLength = 5 * 1024 * 1024; // 5 MB cap on imported JSON payloads
+
     private const string ServerErrorDetail = "An unexpected error occurred.";
 
     /// <summary>
@@ -489,6 +491,11 @@ public static class ExportImportHandler
             return Results.BadRequest(new { error = "Manifest is required" });
         }
 
+        if (request.Manifest.Length > MaxManifestLength)
+        {
+            return Results.Problem(statusCode: StatusCodes.Status413PayloadTooLarge, title: "Manifest too large", detail: $"Manifest exceeds the maximum allowed size of {MaxManifestLength} bytes.");
+        }
+
         try
         {
             // Parse the manifest from JSON
@@ -551,6 +558,11 @@ public static class ExportImportHandler
         if (request.Manifest == null)
         {
             return Results.BadRequest(new { error = "Manifest is required" });
+        }
+
+        if (request.Manifest.Length > MaxManifestLength)
+        {
+            return Results.Problem(statusCode: StatusCodes.Status413PayloadTooLarge, title: "Manifest too large", detail: $"Manifest exceeds the maximum allowed size of {MaxManifestLength} bytes.");
         }
 
         try
@@ -634,6 +646,10 @@ public static class ExportImportHandler
         {
             return Results.BadRequest(new { error = "Realm JSON is required" });
         }
+        if (request.RealmJson.Length > MaxManifestLength)
+        {
+            return Results.Problem(statusCode: StatusCodes.Status413PayloadTooLarge, title: "Manifest too large", detail: $"Realm JSON exceeds the maximum allowed size of {MaxManifestLength} bytes.");
+        }
 
         try
         {
@@ -702,6 +718,10 @@ public static class ExportImportHandler
         if (string.IsNullOrEmpty(request.RealmJson))
         {
             return Results.BadRequest(new { error = "Realm JSON is required" });
+        }
+        if (request.RealmJson.Length > MaxManifestLength)
+        {
+            return Results.Problem(statusCode: StatusCodes.Status413PayloadTooLarge, title: "Manifest too large", detail: $"Realm JSON exceeds the maximum allowed size of {MaxManifestLength} bytes.");
         }
 
         try
@@ -776,6 +796,10 @@ public static class ExportImportHandler
         if (string.IsNullOrEmpty(request.ClientJson))
         {
             return Results.BadRequest(new { error = "Client JSON is required" });
+        }
+        if (request.ClientJson.Length > MaxManifestLength)
+        {
+            return Results.Problem(statusCode: StatusCodes.Status413PayloadTooLarge, title: "Manifest too large", detail: $"Client JSON exceeds the maximum allowed size of {MaxManifestLength} bytes.");
         }
 
         try
@@ -861,6 +885,10 @@ public static class ExportImportHandler
         if (string.IsNullOrEmpty(request.ClientJson))
         {
             return Results.BadRequest(new { error = "Client JSON is required" });
+        }
+        if (request.ClientJson.Length > MaxManifestLength)
+        {
+            return Results.Problem(statusCode: StatusCodes.Status413PayloadTooLarge, title: "Manifest too large", detail: $"Client JSON exceeds the maximum allowed size of {MaxManifestLength} bytes.");
         }
 
         if (request.TargetRealmId == null)
@@ -957,6 +985,10 @@ public static class ExportImportHandler
         {
             return Results.BadRequest(new { error = "Provider JSON is required" });
         }
+        if (request.ProviderJson.Length > MaxManifestLength)
+        {
+            return Results.Problem(statusCode: StatusCodes.Status413PayloadTooLarge, title: "Manifest too large", detail: $"Provider JSON exceeds the maximum allowed size of {MaxManifestLength} bytes.");
+        }
 
         try
         {
@@ -1025,6 +1057,10 @@ public static class ExportImportHandler
         {
             return Results.BadRequest(new { error = "Provider JSON is required" });
         }
+        if (request.ProviderJson.Length > MaxManifestLength)
+        {
+            return Results.Problem(statusCode: StatusCodes.Status413PayloadTooLarge, title: "Manifest too large", detail: $"Provider JSON exceeds the maximum allowed size of {MaxManifestLength} bytes.");
+        }
 
         try
         {
@@ -1091,24 +1127,31 @@ public static class ExportImportHandler
     {
         // Export endpoints (tenant-specific)
         var exportGroup = endpoints.MapGroup("/admin/api/platform/tenants/{slug}")
+            .RequireRateLimiting("rl-admin")
             .WithTags("Export/Import");
 
         var tenantRealmExportGroup = endpoints.MapGroup("/t/{slug}/admin/api/realms/{id:guid}")
+            .RequireRateLimiting("rl-admin")
             .WithTags("Export/Import");
 
         var tenantClientExportGroup = endpoints.MapGroup("/t/{slug}/admin/api/clients/{id:guid}")
+            .RequireRateLimiting("rl-admin")
             .WithTags("Export/Import");
 
         var tenantProviderExportGroup = endpoints.MapGroup("/t/{slug}/admin/api/providers/{id:guid}")
+            .RequireRateLimiting("rl-admin")
             .WithTags("Export/Import");
 
         var realmExportGroup = endpoints.MapGroup("/admin/api/realms/{id:guid}")
+            .RequireRateLimiting("rl-admin")
             .WithTags("Export/Import");
 
         var clientExportGroup = endpoints.MapGroup("/admin/api/clients/{id:guid}")
+            .RequireRateLimiting("rl-admin")
             .WithTags("Export/Import");
 
         var providerExportGroup = endpoints.MapGroup("/admin/api/providers/{id:guid}")
+            .RequireRateLimiting("rl-admin")
             .WithTags("Export/Import");
 
         exportGroup.MapGet("/export", ExportTenant)
@@ -1216,6 +1259,7 @@ public static class ExportImportHandler
 
         // Import endpoints (platform-level)
         var importGroup = endpoints.MapGroup("/admin/api/platform/tenants/import")
+            .RequireRateLimiting("rl-admin")
             .WithTags("Export/Import")
             .RequireCookieAntiforgeryForUnsafeMethods();
 
@@ -1235,6 +1279,7 @@ public static class ExportImportHandler
 
         // Realm import endpoints (tenant-level)
         var realmImportGroup = endpoints.MapGroup("/admin/api/realms/import")
+            .RequireRateLimiting("rl-admin")
             .WithTags("Export/Import")
             .RequireCookieAntiforgeryForUnsafeMethods();
 
@@ -1255,6 +1300,7 @@ public static class ExportImportHandler
 
         // Client import endpoints (tenant-level)
         var clientImportGroup = endpoints.MapGroup("/admin/api/clients/import")
+            .RequireRateLimiting("rl-admin")
             .WithTags("Export/Import")
             .RequireCookieAntiforgeryForUnsafeMethods();
 
@@ -1275,6 +1321,7 @@ public static class ExportImportHandler
 
         // Identity provider import endpoints (tenant-level)
         var providerImportGroup = endpoints.MapGroup("/admin/api/providers/import")
+            .RequireRateLimiting("rl-admin")
             .WithTags("Export/Import")
             .RequireCookieAntiforgeryForUnsafeMethods();
 
@@ -1295,6 +1342,7 @@ public static class ExportImportHandler
 
         // Configuration audit log endpoints
         var auditGroup = endpoints.MapGroup("/admin/api/configuration-audit")
+            .RequireRateLimiting("rl-admin")
             .WithTags("Export/Import");
 
         auditGroup.MapGet("/", GetAuditLogs)
@@ -1312,6 +1360,7 @@ public static class ExportImportHandler
 
         // Tenant-prefixed audit group (so CLI calls via /t/{slug}/admin/api/... work)
         var tenantAuditGroup = endpoints.MapGroup("/t/{slug}/admin/api/configuration-audit")
+            .RequireRateLimiting("rl-admin")
             .WithTags("Export/Import");
 
         tenantAuditGroup.MapGet("/", GetAuditLogs)

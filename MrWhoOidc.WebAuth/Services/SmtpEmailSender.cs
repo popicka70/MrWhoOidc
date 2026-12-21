@@ -4,34 +4,39 @@ using System.Net.Mime;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using MrWhoOidc.Auth.Services;
+using MrWhoOidc.Auth.Utils;
 
 namespace MrWhoOidc.WebAuth.Services;
 
 internal sealed class SmtpEmailSender(IOptions<MailOptions> options, ILogger<SmtpEmailSender> logger) : IEmailSender
 {
+    private static string TokenizeEmail(string? email)
+        => string.IsNullOrWhiteSpace(email) ? "[empty]" : $"[sha256:{CryptoHelper.ComputeSha256Hex(email.Trim().ToLowerInvariant())[..12]}]";
+
     public async Task SendAsync(EmailMessage message, CancellationToken cancellationToken = default)
     {
+        var recipientHash = TokenizeEmail(message.To.Email);
         var settings = options.Value;
         if (!settings.Enabled)
         {
-            logger.LogWarning("SMTP email disabled. Cannot send {Subject} to {Recipient}", message.Subject, message.To.Email);
+            logger.LogWarning("SMTP email disabled. Cannot send {Subject} to {RecipientHash}", message.Subject, recipientHash);
             throw new InvalidOperationException("Outgoing email is disabled. Set Mail:Enabled to true before sending email.");
         }
 
         if (string.IsNullOrWhiteSpace(settings.SmtpHost))
         {
-            logger.LogWarning("SMTP host not configured. Unable to send email {Subject} to {Recipient}", message.Subject, message.To.Email);
+            logger.LogWarning("SMTP host not configured. Unable to send email {Subject} to {RecipientHash}", message.Subject, recipientHash);
             throw new InvalidOperationException("Outgoing email is not configured. Set Mail:SmtpHost before sending email.");
         }
 
         logger.LogInformation(
-            "Attempting SMTP send {Subject} to {Recipient} via {Host}:{Port} ssl={UseSsl} from {FromAddress} auth={HasUsername}",
+            "Attempting SMTP send {Subject} to {RecipientHash} via {Host}:{Port} ssl={UseSsl} from {FromHash} auth={HasUsername}",
             message.Subject,
-            message.To.Email,
+            recipientHash,
             settings.SmtpHost,
             settings.SmtpPort,
             settings.UseSsl,
-            settings.FromAddress,
+            TokenizeEmail(settings.FromAddress),
             !string.IsNullOrWhiteSpace(settings.Username));
 
         try
@@ -72,11 +77,11 @@ internal sealed class SmtpEmailSender(IOptions<MailOptions> options, ILogger<Smt
             }
 
             await client.SendMailAsync(mail, cancellationToken).ConfigureAwait(false);
-            logger.LogInformation("Sent email {Subject} to {Recipient}", message.Subject, message.To.Email);
+            logger.LogInformation("Sent email {Subject} to {RecipientHash}", message.Subject, recipientHash);
         }
         catch (Exception ex)
         {
-            logger.LogError(ex, "Failed to send email {Subject} to {Recipient}", message.Subject, message.To.Email);
+            logger.LogError(ex, "Failed to send email {Subject} to {RecipientHash}", message.Subject, recipientHash);
             throw;
         }
     }

@@ -99,8 +99,8 @@ public class IndexModel(
         {
             var blockerList = string.Join(", ", blockers);
             logger.LogWarning(
-                "Cannot delete user {UserId} (username {Username}) in tenant {TenantId}: still referenced by: {Blockers}",
-                id, username, tenantId, blockerList);
+                "Cannot delete user {UserId} ({UserHash}) in tenant {TenantId}: still referenced by: {Blockers}",
+                id, HashForLog(username), tenantId, blockerList);
             TempData["Error"] = $"Cannot delete user '{username}' because it is still referenced by: {blockerList}. Remove or reassign those records before deleting the user.";
             return TenantAwareRedirectToPage();
         }
@@ -113,8 +113,8 @@ public class IndexModel(
         catch (DbUpdateException ex)
         {
             logger.LogError(ex,
-                "Unable to delete user {UserId} (username {Username}) in tenant {TenantId} due to a referential-integrity violation",
-                id, username, tenantId);
+                "Unable to delete user {UserId} ({UserHash}) in tenant {TenantId} due to a referential-integrity violation",
+                id, HashForLog(username), tenantId);
             TempData["Error"] = $"Unable to delete user '{username}'. The user is still referenced by other records that could not be removed automatically. Remove or reassign those records and try again.";
             return TenantAwareRedirectToPage();
         }
@@ -155,7 +155,7 @@ public class IndexModel(
             return TenantAwareRedirectToPage();
         }
 
-        logger.LogInformation("User {UserId} ({Username}) deactivated in tenant {TenantId}", id, entity.Username, currentTenantId);
+        logger.LogInformation("User {UserId} ({UserHash}) deactivated in tenant {TenantId}", id, HashForLog(entity.Username), currentTenantId);
         await userService.InvalidateUserCacheAsync(id, entity.Username, entity.TenantId);
         TempData["Success"] = $"User '{entity.Username}' has been deactivated.";
         return TenantAwareRedirect("/Admin/Users");
@@ -191,7 +191,7 @@ public class IndexModel(
             return TenantAwareRedirectToPage();
         }
 
-        logger.LogInformation("User {UserId} ({Username}) reactivated in tenant {TenantId}", id, entity.Username, currentTenantId);
+        logger.LogInformation("User {UserId} ({UserHash}) reactivated in tenant {TenantId}", id, HashForLog(entity.Username), currentTenantId);
         await userService.InvalidateUserCacheAsync(id, entity.Username, entity.TenantId);
         TempData["Success"] = $"User '{entity.Username}' has been reactivated.";
         return TenantAwareRedirect("/Admin/Users");

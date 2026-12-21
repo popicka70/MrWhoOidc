@@ -105,9 +105,10 @@ public class ProfileModel(
             user.EmailVerified = false;
             user.EmailVerifiedAt = null;
 
-            // H5: rotate the security stamp on the linked UserAccount (same id as the
-            // per-tenant User) so existing auth cookies are invalidated on their next request.
-            var account = await db.UserAccounts.FirstOrDefaultAsync(a => a.Id == user.Id);
+            // H5: rotate the security stamp on the linked UserAccount (UserAccountId when set, else legacy User.Id)
+            // so existing auth cookies are invalidated on their next request.
+            var accountId = user.UserAccountId ?? user.Id;
+            var account = await db.UserAccounts.FirstOrDefaultAsync(a => a.Id == accountId);
             if (account is not null)
             {
                 account.SecurityStamp = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));

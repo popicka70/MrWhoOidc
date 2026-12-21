@@ -71,11 +71,12 @@ public class DistributedRateLimiterMiddleware
         }
 
         // --- Delegated Access rate limits ---
+        // Partition by authenticated user (when present) and caller IP — never by unauthenticated Basic header alone.
 
         // Rate-limit delegation create: /account/delegated-access/create (POST)
         if (IsEndpoint(path, "/account/delegated-access/create"))
         {
-            string key = ExtractClientId(context) ?? ExtractIp(context) ?? "unknown";
+            string key = ExtractUserOrIpPartitionKey(context);
             var (allowed, retryAfter, remaining, limit, resetAt) = await TryConsumeAsync("delegation-create", key, 5, TimeSpan.FromMinutes(1));
             if (!allowed)
             {
@@ -88,9 +89,9 @@ public class DistributedRateLimiterMiddleware
 
         // Rate-limit delegation accept: /account/delegated-access/invitations/{token} (POST)
         // Match prefix since the token segment is variable.
-        if (path.StartsWith("/account/delegated-access/invitations/", StringComparison.Ordinal))
+        if (IsTenantAwarePrefix(path, "/account/delegated-access/invitations/"))
         {
-            string key = ExtractClientId(context) ?? ExtractIp(context) ?? "unknown";
+            string key = ExtractUserOrIpPartitionKey(context);
             var (allowed, retryAfter, remaining, limit, resetAt) = await TryConsumeAsync("delegation-accept", key, 10, TimeSpan.FromMinutes(1));
             if (!allowed)
             {
@@ -103,9 +104,10 @@ public class DistributedRateLimiterMiddleware
 
         // Rate-limit delegation activate: /account/delegated-access/{id}/activate (POST)
         // Match the fixed suffix after the variable grant-id segment.
-        if (path.EndsWith("/activate", StringComparison.Ordinal) && path.Contains("/delegated-access/", StringComparison.Ordinal))
+        var normalizedPath = NormalizePath(path);
+        if (normalizedPath.EndsWith("/activate", StringComparison.Ordinal) && normalizedPath.Contains("/delegated-access/", StringComparison.Ordinal))
         {
-            string key = ExtractClientId(context) ?? ExtractIp(context) ?? "unknown";
+            string key = ExtractUserOrIpPartitionKey(context);
             var (allowed, retryAfter, remaining, limit, resetAt) = await TryConsumeAsync("delegation-activate", key, 20, TimeSpan.FromMinutes(1));
             if (!allowed)
             {
@@ -121,28 +123,57 @@ public class DistributedRateLimiterMiddleware
 
     /// <summary>
     /// Returns true if the request path matches the given endpoint, accounting for
-    /// tenant-prefixed paths (e.g. /t/{slug}/token as well as /token).
+    /// trailing slashes and tenant-prefixed paths (e.g. /t/{slug}/token/ as well as /token/).
     /// </summary>
     private static bool IsEndpoint(string lowerPath, string endpoint)
     {
-        if (lowerPath == endpoint) return true;
+        var normalizedPath = NormalizePath(lowerPath);
+        var normalizedEndpoint = NormalizePath(endpoint);
+        if (normalizedPath == normalizedEndpoint) return true;
         // Tenant-prefixed: /t/{slug}{endpoint}
-        if (lowerPath.StartsWith("/t/", StringComparison.Ordinal))
+        var tenantSuffix = ExtractTenantSuffix(normalizedPath);
+        return tenantSuffix is not null && tenantSuffix == normalizedEndpoint;
+    }
+
+    private static bool IsTenantAwarePrefix(string lowerPath, string prefix)
+    {
+        if (lowerPath.StartsWith(prefix, StringComparison.Ordinal)) return true;
+        var tenantSuffix = ExtractTenantSuffix(lowerPath);
+        return tenantSuffix is not null && tenantSuffix.StartsWith(prefix, StringComparison.Ordinal);
+    }
+
+    private static string NormalizePath(string path)
+        => path.Length > 1 ? path.TrimEnd('/') : path;
+
+    private static string? ExtractTenantSuffix(string lowerPath)
+    {
+        if (!lowerPath.StartsWith("/t/", StringComparison.Ordinal))
         {
-            var afterSlug = lowerPath.IndexOf('/', 3); // skip past /t/
-            if (afterSlug >= 0)
+            return null;
+        }
+
+        var afterSlug = lowerPath.IndexOf('/', 3); // skip past /t/
+        return afterSlug >= 0 ? lowerPath[afterSlug..] : null;
+    }
+
+    private static string ExtractUserOrIpPartitionKey(HttpContext ctx)
+    {
+        var ip = ExtractIp(ctx) ?? "unknown";
+        if (ctx.User?.Identity?.IsAuthenticated == true)
+        {
+            var userId = ctx.User.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value
+                ?? ctx.User.FindFirst("sub")?.Value;
+            if (!string.IsNullOrEmpty(userId))
             {
-                var suffix = lowerPath[afterSlug..];
-                if (suffix == endpoint) return true;
+                return $"u:{userId}|ip:{ip}";
             }
         }
-        return false;
+
+        return $"ip:{ip}";
     }
 
     private static string? ExtractIp(HttpContext ctx)
         => ctx.Connection.RemoteIpAddress?.ToString();
-
-    private static string? ExtractClientId(HttpContext ctx) => RateLimitPartitionKeys.GetClientId(ctx);
 
     private static async Task<IFormCollection?> TryReadFormAsync(HttpContext context)
     {

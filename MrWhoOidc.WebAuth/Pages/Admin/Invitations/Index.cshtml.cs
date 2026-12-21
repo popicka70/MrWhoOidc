@@ -3,7 +3,10 @@ using System.Security.Claims;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Options;
 using MrWhoOidc.Auth.MultiTenancy;
+using MrWhoOidc.Auth.Options;
 using MrWhoOidc.Auth.Services;
 using MrWhoOidc.WebAuth.Pages.Admin;
 
@@ -13,7 +16,9 @@ namespace MrWhoOidc.WebAuth.Pages.Admin.Invitations;
 public class IndexModel(
     ITenantAccessor tenantAccessor,
     IMultiTenancyOptions multiTenancyOptions,
-    ITenantEnrollmentService tenantEnrollment) : TenantAwarePageModel(tenantAccessor, multiTenancyOptions)
+    ITenantEnrollmentService tenantEnrollment,
+    IOptions<OidcOptions> oidcOptions,
+    IHostEnvironment environment) : TenantAwarePageModel(tenantAccessor, multiTenancyOptions)
 {
     public sealed class InviteInput
     {
@@ -108,8 +113,27 @@ public class IndexModel(
 
     private string BuildInvitationLink(string token)
     {
-        var request = HttpContext.Request;
-        return $"{request.Scheme}://{request.Host}/invitations/{Uri.EscapeDataString(token)}";
+        var oidc = oidcOptions.Value;
+        var configuredBaseUrl =
+            (!string.IsNullOrWhiteSpace(oidc.PublicBaseUrl) ? oidc.PublicBaseUrl.TrimEnd('/') : null)
+            ?? (!string.IsNullOrWhiteSpace(oidc.Issuer) ? oidc.Issuer.TrimEnd('/') : null);
+
+        string baseUrl;
+        if (!string.IsNullOrWhiteSpace(configuredBaseUrl))
+        {
+            baseUrl = configuredBaseUrl;
+        }
+        else if (environment.IsDevelopment())
+        {
+            var request = HttpContext.Request;
+            baseUrl = $"{request.Scheme}://{request.Host}{request.PathBase}".TrimEnd('/');
+        }
+        else
+        {
+            throw new InvalidOperationException("Oidc:PublicBaseUrl or Oidc:Issuer must be configured outside Development to build invitation links.");
+        }
+
+        return $"{baseUrl}/invitations/{Uri.EscapeDataString(token)}";
     }
 
     private Guid? GetCurrentUserId()

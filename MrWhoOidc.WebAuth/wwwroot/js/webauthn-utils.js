@@ -144,7 +144,9 @@ class WebAuthnUtils {
             case 'SecurityError':
                 return 'The operation was blocked for security reasons.';
             default:
-                return error.message || 'An unexpected error occurred.';
+                return typeof error.message === 'string' && error.message.length > 0
+                    ? error.message
+                    : 'An unexpected error occurred.';
         }
     }
 
@@ -153,7 +155,11 @@ class WebAuthnUtils {
      */
     static getCSRFToken() {
         const token = document.querySelector('input[name="__RequestVerificationToken"]');
-        return token ? token.value : null;
+        if (token && token.value) {
+            return token.value;
+        }
+        const meta = document.querySelector('meta[name="mrwho-csrf-token"]');
+        return meta && meta.content ? meta.content : null;
     }
 
     /**

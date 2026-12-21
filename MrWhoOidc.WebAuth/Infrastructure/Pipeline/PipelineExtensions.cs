@@ -260,26 +260,48 @@ public static class PipelineExtensions
             return false;
         }
 
-        var adminMarkerIndex = value.IndexOf("/admin/license", StringComparison.OrdinalIgnoreCase);
-        if (adminMarkerIndex >= 0)
-        {
-            var prefix = value[..adminMarkerIndex];
-            var adminTarget = value.Contains("/admin/license/platform", StringComparison.OrdinalIgnoreCase)
-                ? "/platform-admin"
-                : "/admin/clients";
+        var normalized = value.Length > 1 ? value.TrimEnd('/') : value;
+        var tenantPrefix = string.Empty;
+        var routePath = normalized;
 
-            redirectPath = string.Concat(prefix, adminTarget);
-            return true;
+        if (normalized.StartsWith("/t/", StringComparison.OrdinalIgnoreCase))
+        {
+            var afterSlug = normalized.IndexOf('/', 3);
+            if (afterSlug <= 3)
+            {
+                return false;
+            }
+
+            var slug = normalized[3..afterSlug];
+            if (!MrWhoOidc.Auth.MultiTenancy.TenantSlug.IsValid(slug))
+            {
+                return false;
+            }
+
+            tenantPrefix = $"/t/{slug}";
+            routePath = normalized[afterSlug..];
         }
 
-        var platformAdminMarkerIndex = value.IndexOf("/platform-admin/license", StringComparison.OrdinalIgnoreCase);
-        if (platformAdminMarkerIndex >= 0)
+        string? targetSuffix = routePath.ToLowerInvariant() switch
         {
-            var prefix = value[..platformAdminMarkerIndex];
-            redirectPath = string.Concat(prefix, "/platform-admin");
-            return true;
+            "/admin/license" => "/admin/clients",
+            "/admin/license/platform" => "/platform-admin",
+            "/platform-admin/license" => "/platform-admin",
+            _ => null
+        };
+
+        if (targetSuffix is null)
+        {
+            return false;
         }
 
-        return false;
+        var candidate = string.Concat(tenantPrefix, targetSuffix);
+        if (!MrWhoOidc.WebAuth.Infrastructure.Security.SafeRedirect.IsSafeLocalPath(candidate))
+        {
+            return false;
+        }
+
+        redirectPath = candidate;
+        return true;
     }
 }

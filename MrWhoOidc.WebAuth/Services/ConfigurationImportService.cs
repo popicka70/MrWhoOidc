@@ -633,8 +633,8 @@ public sealed class ConfigurationImportService(
                     var targetRealmName = realmName ?? clientDef.Realm ?? "admin";
                     if (!realmMap.TryGetValue(targetRealmName, out var realmId))
                     {
-                        // If target realm specified in options, use that
-                        if (options.TargetRealmId.HasValue)
+                        // If target realm specified in options, verify it belongs to this tenant
+                        if (options.TargetRealmId.HasValue && realmMap.ContainsValue(options.TargetRealmId.Value))
                         {
                             realmId = options.TargetRealmId.Value;
                         }
@@ -658,6 +658,20 @@ public sealed class ConfigurationImportService(
                     if (existingClient != null)
                     {
                         var resolution = options.GetResolution("Client", clientDef.ClientId);
+
+                        if (existingClient.IsSystemClient && resolution is ConflictResolution.Overwrite or ConflictResolution.Merge)
+                        {
+                            errors.Add(new ImportError
+                            {
+                                EntityType = "Client",
+                                Identifier = clientDef.ClientId,
+                                Code = "SYSTEM_CLIENT_IMMUTABLE",
+                                Message = $"System client '{existingClient.ClientId}' cannot be modified via import."
+                            });
+                            skippedCount++;
+                            _logger.LogWarning("Skipped modifying system client {ClientId} during import", clientDef.ClientId);
+                            continue;
+                        }
 
                         switch (resolution)
                         {
@@ -1374,10 +1388,11 @@ public sealed class ConfigurationImportService(
 
         foreach (var (clientDef, _) in clients)
         {
-            var exists = await _dbContext.Clients
-                .AnyAsync(c => c.ClientId == clientDef.ClientId, cancellationToken);
+            var existingClient = await _dbContext.Clients
+                .AsNoTracking()
+                .FirstOrDefaultAsync(c => c.ClientId == clientDef.ClientId, cancellationToken);
 
-            if (exists)
+            if (existingClient is not null)
             {
                 var resolution = options.GetResolution("Client", clientDef.ClientId);
                 switch (resolution)
@@ -1389,7 +1404,14 @@ public sealed class ConfigurationImportService(
                         created++;
                         break;
                     default:
-                        updated++;
+                        if (existingClient.IsSystemClient)
+                        {
+                            skipped++;
+                        }
+                        else
+                        {
+                            updated++;
+                        }
                         break;
                 }
             }
@@ -1419,13 +1441,12 @@ public sealed class ConfigurationImportService(
 
         var allowedScopes = NormalizeScopeNames(clientDef.AllowedScopes);
         allowedScopes = FilterProtectedScopes(allowedScopes, options.IsPlatformAdmin, clientDef.ClientId, tenantId);
-        await EnsureScopesExistAsync(tenantId, allowedScopes, cancellationToken);
         if (allowedScopes.Count == 0)
         {
             // R7: a new client without `allowedScopes` gets the default scopes (an empty set would mean openid only).
             allowedScopes = [.. ClientProvisioning.DefaultScopes];
-            await EnsureScopesExistAsync(tenantId, allowedScopes, cancellationToken);
         }
+        allowedScopes = await EnsureScopesExistAsync(tenantId, allowedScopes, cancellationToken);
 
         var client = new Client
         {
@@ -1528,6 +1549,17 @@ public sealed class ConfigurationImportService(
         ImportOptions options,
         CancellationToken cancellationToken)
     {
+        if (client.IsSystemClient)
+        {
+            throw new ImportValidationException(new ImportError
+            {
+                EntityType = "Client",
+                Identifier = client.ClientId,
+                Code = "SYSTEM_CLIENT_IMMUTABLE",
+                Message = $"System client '{client.ClientId}' cannot be modified via import."
+            });
+        }
+
         client.ClientName = clientDef.ClientName;
         client.RequirePkce = clientDef.RequirePkce ?? client.RequirePkce;
         client.RequireConsent = clientDef.RequireConsent ?? client.RequireConsent;
@@ -1622,7 +1654,7 @@ public sealed class ConfigurationImportService(
             return;
         }
 
-        await EnsureScopesExistAsync(client.TenantId, allowedScopes, cancellationToken);
+        allowedScopes = await EnsureScopesExistAsync(client.TenantId, allowedScopes, cancellationToken);
 
         // Replace scopes
         if (_dbContext.Database.IsInMemory())
@@ -1656,6 +1688,17 @@ public sealed class ConfigurationImportService(
         ImportOptions options,
         CancellationToken cancellationToken)
     {
+        if (client.IsSystemClient)
+        {
+            throw new ImportValidationException(new ImportError
+            {
+                EntityType = "Client",
+                Identifier = client.ClientId,
+                Code = "SYSTEM_CLIENT_IMMUTABLE",
+                Message = $"System client '{client.ClientId}' cannot be modified via import."
+            });
+        }
+
         if (clientDef.ClientName != null)
             client.ClientName = clientDef.ClientName;
         if (clientDef.RequirePkce.HasValue)
@@ -1715,7 +1758,7 @@ public sealed class ConfigurationImportService(
         var desiredScopes = NormalizeScopeNames(clientDef.AllowedScopes);
         // M-Import: the protected scopes are platform capabilities and are dropped for a non platform admin.
         desiredScopes = FilterProtectedScopes(desiredScopes, options.IsPlatformAdmin, clientDef.ClientId, client.TenantId);
-        await EnsureScopesExistAsync(client.TenantId, desiredScopes, cancellationToken);
+        desiredScopes = await EnsureScopesExistAsync(client.TenantId, desiredScopes, cancellationToken);
 
         foreach (var scopeName in desiredScopes)
         {
@@ -2470,72 +2513,79 @@ public sealed class ConfigurationImportService(
             .Distinct(StringComparer.Ordinal)
             .ToList();
 
-    private async Task EnsureScopesExistAsync(Guid tenantId, List<string> scopeNames, CancellationToken cancellationToken)
+    private async Task<List<string>> EnsureScopesExistAsync(Guid tenantId, List<string> scopeNames, CancellationToken cancellationToken)
     {
         if (scopeNames.Count == 0)
         {
-            return;
+            return [];
         }
 
-        var existing = await _dbContext.Scopes.AsNoTracking()
+        var existingRows = await _dbContext.Scopes
+            .IgnoreQueryFilters()
+            .AsNoTracking()
             .Where(s => scopeNames.Contains(s.Name))
-            .Select(s => s.Name)
+            .Select(s => new { s.Name, s.TenantId, s.IsGlobal })
             .ToListAsync(cancellationToken);
 
-        var existingSet = existing.ToHashSet(StringComparer.Ordinal);
+        var existingSet = existingRows.Select(s => s.Name).ToHashSet(StringComparer.Ordinal);
+        var foreignSet = existingRows
+            .Where(s => s.TenantId.HasValue && s.TenantId.Value != tenantId)
+            .Select(s => s.Name)
+            .ToHashSet(StringComparer.Ordinal);
+
+        if (foreignSet.Count > 0)
+        {
+            _logger.LogWarning(
+                "Import for tenant {TenantId} dropped {Count} scope(s) owned by another tenant",
+                tenantId, foreignSet.Count);
+        }
+
         var missing = scopeNames
             .Where(s => !existingSet.Contains(s))
             .ToList();
 
-        if (missing.Count == 0)
-        {
-            return;
-        }
-
-        var toSeed = missing.Where(s => AutoSeedableGlobalScopes.Contains(s)).ToList();
-        if (toSeed.Count > 0)
-        {
-            foreach (var name in toSeed)
-            {
-                _dbContext.Scopes.Add(new Scope
-                {
-                    Name = name,
-                    TenantId = null,
-                    IsGlobal = true,
-                    IsExposed = true
-                });
-            }
-
-            await _dbContext.SaveChangesAsync(cancellationToken);
-
-            existing = await _dbContext.Scopes.AsNoTracking()
-                .Where(s => scopeNames.Contains(s.Name))
-                .Select(s => s.Name)
-                .ToListAsync(cancellationToken);
-
-            existingSet = existing.ToHashSet(StringComparer.Ordinal);
-            missing = scopeNames
-                .Where(s => !existingSet.Contains(s))
-                .ToList();
-        }
-
-        // Auto-create remaining missing scopes as tenant-scoped/custom scopes.
-        // This keeps client import self-contained for new environments.
         if (missing.Count > 0)
         {
-            foreach (var name in missing)
+            var toSeed = missing.Where(s => AutoSeedableGlobalScopes.Contains(s)).ToList();
+            if (toSeed.Count > 0)
             {
-                _dbContext.Scopes.Add(new Scope
+                foreach (var name in toSeed)
                 {
-                    Name = name,
-                    TenantId = tenantId,
-                    IsGlobal = false,
-                    IsExposed = true
-                });
+                    _dbContext.Scopes.Add(new Scope
+                    {
+                        Name = name,
+                        TenantId = null,
+                        IsGlobal = true,
+                        IsExposed = true
+                    });
+                }
+
+                await _dbContext.SaveChangesAsync(cancellationToken);
+
+                existingSet.UnionWith(toSeed);
+                missing = missing.Where(s => !existingSet.Contains(s)).ToList();
             }
 
-            await _dbContext.SaveChangesAsync(cancellationToken);
+            // Auto-create remaining missing scopes as tenant-scoped/custom scopes.
+            // This keeps client import self-contained for new environments.
+            if (missing.Count > 0)
+            {
+                foreach (var name in missing)
+                {
+                    _dbContext.Scopes.Add(new Scope
+                    {
+                        Name = name,
+                        TenantId = tenantId,
+                        IsGlobal = false,
+                        IsExposed = true
+                    });
+                }
+
+                await _dbContext.SaveChangesAsync(cancellationToken);
+            }
         }
+
+        return scopeNames.Where(s => !foreignSet.Contains(s)).ToList();
     }
 
     private sealed class ImportValidationException(ImportError error) : Exception(error.Message)

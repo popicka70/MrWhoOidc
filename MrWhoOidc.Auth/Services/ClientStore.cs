@@ -60,9 +60,18 @@ public interface IClientStore
     Task<ClientSecret?> GetPrimarySecretAsync(Guid clientRecordId, CancellationToken ct = default);
     Task<List<ClientSecret>> GetActiveSecretsAsync(Guid clientRecordId, CancellationToken ct = default);
     Task<ClientSecret> CreateSecretAsync(Guid clientRecordId, string secretValue, string? description, string? createdBy, DateTime? expiresAtUtc = null, CancellationToken ct = default);
+    [Obsolete("Use ActivateSecretAsync(Guid clientRecordId, Guid secretId, string activatedBy, CancellationToken ct) to bind the secret to its owning client.")]
     Task<bool> ActivateSecretAsync(Guid secretId, string activatedBy, CancellationToken ct = default);
+    [Obsolete("Use SetPrimarySecretAsync(Guid clientRecordId, Guid secretId, string updatedBy, CancellationToken ct) to bind the secret to its owning client.")]
     Task<bool> SetPrimarySecretAsync(Guid secretId, string updatedBy, CancellationToken ct = default);
+    [Obsolete("Use RevokeSecretAsync(Guid clientRecordId, Guid secretId, string revokedBy, CancellationToken ct) to bind the secret to its owning client.")]
     Task<bool> RevokeSecretAsync(Guid secretId, string revokedBy, CancellationToken ct = default);
+    Task<bool> ActivateSecretAsync(Guid clientRecordId, Guid secretId, string activatedBy, CancellationToken ct = default)
+        => throw new NotSupportedException("Client-bound ActivateSecretAsync is not implemented.");
+    Task<bool> SetPrimarySecretAsync(Guid clientRecordId, Guid secretId, string updatedBy, CancellationToken ct = default)
+        => throw new NotSupportedException("Client-bound SetPrimarySecretAsync is not implemented.");
+    Task<bool> RevokeSecretAsync(Guid clientRecordId, Guid secretId, string revokedBy, CancellationToken ct = default)
+        => throw new NotSupportedException("Client-bound RevokeSecretAsync is not implemented.");
     Task<bool> RecordSecretUsageAsync(Guid secretId, CancellationToken ct = default);
 }
 
@@ -138,7 +147,9 @@ internal sealed class ClientStore(
                      && (s.ExpiresAtUtc == null || s.ExpiresAtUtc > now))
             .ToList();
 
-        if (activeSecrets.Any())
+        // Once any ClientSecrets row exists for the client (even expired, inactive, or revoked),
+        // never fall back to the superseded legacy ClientSecretHash.
+        if (client.ClientSecrets.Count > 0)
         {
             ClientSecret? matchedActiveSecret = null;
             foreach (var secret in activeSecrets)
@@ -322,10 +333,18 @@ internal sealed class ClientStore(
         return secret;
     }
 
-    public async Task<bool> ActivateSecretAsync(Guid secretId, string activatedBy, CancellationToken ct = default)
+    public Task<bool> ActivateSecretAsync(Guid secretId, string activatedBy, CancellationToken ct = default)
+        => ActivateSecretInternalAsync(clientRecordId: null, secretId, activatedBy, ct);
+
+    public Task<bool> ActivateSecretAsync(Guid clientRecordId, Guid secretId, string activatedBy, CancellationToken ct = default)
+        => ActivateSecretInternalAsync(clientRecordId, secretId, activatedBy, ct);
+
+    private async Task<bool> ActivateSecretInternalAsync(Guid? clientRecordId, Guid secretId, string activatedBy, CancellationToken ct)
     {
         var secret = await db.ClientSecrets
-            .FirstOrDefaultAsync(s => s.Id == secretId, ct)
+            .FirstOrDefaultAsync(
+                s => s.Id == secretId && (!clientRecordId.HasValue || s.ClientId == clientRecordId.Value),
+                ct)
             .ConfigureAwait(false);
 
         if (secret == null) return false;
@@ -337,16 +356,25 @@ internal sealed class ClientStore(
         return true;
     }
 
-    public async Task<bool> SetPrimarySecretAsync(Guid secretId, string updatedBy, CancellationToken ct = default)
+    public Task<bool> SetPrimarySecretAsync(Guid secretId, string updatedBy, CancellationToken ct = default)
+        => SetPrimarySecretInternalAsync(clientRecordId: null, secretId, updatedBy, ct);
+
+    public Task<bool> SetPrimarySecretAsync(Guid clientRecordId, Guid secretId, string updatedBy, CancellationToken ct = default)
+        => SetPrimarySecretInternalAsync(clientRecordId, secretId, updatedBy, ct);
+
+    private async Task<bool> SetPrimarySecretInternalAsync(Guid? clientRecordId, Guid secretId, string updatedBy, CancellationToken ct)
     {
         var strategy = db.Database.CreateExecutionStrategy();
         return await strategy.ExecuteAsync(async () =>
         {
             var secret = await db.ClientSecrets
-                .FirstOrDefaultAsync(s => s.Id == secretId, ct)
+                .FirstOrDefaultAsync(
+                    s => s.Id == secretId && (!clientRecordId.HasValue || s.ClientId == clientRecordId.Value),
+                    ct)
                 .ConfigureAwait(false);
 
             if (secret == null) return false;
+            if (secret.ActivatedAtUtc == null || secret.RevokedAtUtc != null) return false;
             if (secret.IsPrimary) return true;
 
             // EF Core InMemory provider doesn't support transactions; tests may treat the
@@ -395,10 +423,18 @@ internal sealed class ClientStore(
         }).ConfigureAwait(false);
     }
 
-    public async Task<bool> RevokeSecretAsync(Guid secretId, string revokedBy, CancellationToken ct = default)
+    public Task<bool> RevokeSecretAsync(Guid secretId, string revokedBy, CancellationToken ct = default)
+        => RevokeSecretInternalAsync(clientRecordId: null, secretId, revokedBy, ct);
+
+    public Task<bool> RevokeSecretAsync(Guid clientRecordId, Guid secretId, string revokedBy, CancellationToken ct = default)
+        => RevokeSecretInternalAsync(clientRecordId, secretId, revokedBy, ct);
+
+    private async Task<bool> RevokeSecretInternalAsync(Guid? clientRecordId, Guid secretId, string revokedBy, CancellationToken ct)
     {
         var secret = await db.ClientSecrets
-            .FirstOrDefaultAsync(s => s.Id == secretId, ct)
+            .FirstOrDefaultAsync(
+                s => s.Id == secretId && (!clientRecordId.HasValue || s.ClientId == clientRecordId.Value),
+                ct)
             .ConfigureAwait(false);
 
         if (secret == null) return false;

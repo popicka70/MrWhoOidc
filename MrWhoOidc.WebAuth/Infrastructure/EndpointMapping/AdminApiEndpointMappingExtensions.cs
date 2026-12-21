@@ -908,6 +908,7 @@ public static class AdminApiEndpointMappingExtensions
             AuthDbContext db,
             ITenantAccessor tenantAccessor,
             IClientStore clientStore,
+            IAuthorizationService authorizationService,
             CreateClientInput input,
             HttpContext httpContext,
             CancellationToken ct) =>
@@ -934,6 +935,40 @@ public static class AdminApiEndpointMappingExtensions
             var unknownGrant = input.GrantTypes?.FirstOrDefault(g => !ClientProvisioning.IsKnownGrantType(g));
             if (unknownGrant is not null)
                 return Results.Problem(statusCode: 400, title: "Validation failed", detail: $"Unsupported grant type: {unknownGrant}");
+            var isPlatformAdmin = (await authorizationService.AuthorizeAsync(httpContext.User, "platform-admin")).Succeeded;
+            var requestedScopes = input.Scope?
+                .Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+            if (requestedScopes is { Count: > 0 })
+            {
+                var forbiddenScope = requestedScopes.FirstOrDefault(s =>
+                    !ClientProvisioning.MayAssignProtectedScope(s, isPlatformAdmin, clientMayObtainAdminApi: false));
+                if (forbiddenScope is not null)
+                {
+                    return Results.Problem(
+                        statusCode: 403,
+                        title: "Forbidden",
+                        detail: $"Scope '{forbiddenScope}' may only be assigned by a platform admin to an eligible client.");
+                }
+
+                var availableScopes = await db.Scopes
+                    .IgnoreQueryFilters()
+                    .AsNoTracking()
+                    .Where(s => requestedScopes.Contains(s.Name) && (s.TenantId == null || s.TenantId == currentTenantId.Value))
+                    .Select(s => s.Name)
+                    .ToListAsync(ct);
+                var missingScope = requestedScopes.FirstOrDefault(s =>
+                    !availableScopes.Contains(s, StringComparer.Ordinal)
+                    && !MrWhoOidc.Auth.Protocols.OidcConstants.Scopes.AllStandardScopes.Contains(s, StringComparer.Ordinal));
+                if (missingScope is not null)
+                {
+                    return Results.Problem(
+                        statusCode: 400,
+                        title: "Validation failed",
+                        detail: $"Unknown scope: {missingScope}");
+                }
+            }
             var client = new Client
             {
                 RegistrationSource = ClientRegistrationSources.Api, // R10
@@ -962,8 +997,9 @@ public static class AdminApiEndpointMappingExtensions
             await ClientProvisioning.AssignScopesAsync(
                 db,
                 client,
-                input.Scope?.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
-                ct);
+                requestedScopes,
+                ct,
+                isPlatformAdmin);
             await db.SaveChangesAsync(ct);
 
             string? generatedSecret = null;
@@ -974,7 +1010,7 @@ public static class AdminApiEndpointMappingExtensions
                 var username = httpContext.User.Identity?.Name ?? "system";
                 var secret = await clientStore.CreateSecretAsync(
                     client.Id, generatedSecret, "Initial secret", username, null, ct);
-                await clientStore.ActivateSecretAsync(secret.Id, username, ct);
+                await clientStore.ActivateSecretAsync(client.Id, secret.Id, username, ct);
             }
 
             return Results.Created($"/admin/api/clients/{client.Id}", new
@@ -1020,22 +1056,26 @@ public static class AdminApiEndpointMappingExtensions
         admin.MapPost("/scopes", async (
             AuthDbContext db,
             ITenantAccessor tenantAccessor,
+            IScopeNameValidator scopeNameValidator,
             ScopeInput input,
             CancellationToken ct) =>
         {
             if (string.IsNullOrWhiteSpace(input.Name))
                 return Results.Problem(statusCode: 400, title: "Validation failed", detail: "name is required");
-            var currentTenantId = tenantAccessor.CurrentTenant?.TenantId;
-            if (!currentTenantId.HasValue)
+            var currentTenant = tenantAccessor.CurrentTenant;
+            if (currentTenant is null)
                 return Results.Problem(statusCode: 403, title: "No tenant context");
             var nameVal = input.Name.Trim();
-            var exists = await db.Scopes.AnyAsync(s => s.Name == nameVal && s.TenantId == currentTenantId.Value, ct);
+            var validation = scopeNameValidator.ValidateScopeName(nameVal, isGlobal: false, tenantSlug: currentTenant.Slug);
+            if (!validation.IsValid)
+                return Results.Problem(statusCode: 400, title: "Validation failed", detail: validation.ErrorMessage ?? "Invalid scope name");
+            var exists = await db.Scopes.IgnoreQueryFilters().AnyAsync(s => s.Name == nameVal, ct);
             if (exists)
-                return Results.Problem(statusCode: 409, title: "Conflict", detail: "A scope with that name already exists in this tenant");
+                return Results.Problem(statusCode: 409, title: "Conflict", detail: "A scope with that name already exists");
             var scope = new Scope
             {
                 Name = nameVal,
-                TenantId = currentTenantId.Value,
+                TenantId = currentTenant.TenantId,
                 Description = input.Description?.Trim(),
                 IsExposed = input.IsExposed ?? true,
                 IsGlobal = false
@@ -1360,8 +1400,31 @@ public static class AdminApiEndpointMappingExtensions
 
     private static string BuildInvitationLink(HttpContext httpContext, string token)
     {
-        var request = httpContext.Request;
-        return $"{request.Scheme}://{request.Host}/invitations/{Uri.EscapeDataString(token)}";
+        var oidc = httpContext.RequestServices.GetService<Microsoft.Extensions.Options.IOptions<OidcOptions>>()?.Value
+            ?? httpContext.RequestServices.GetService<OidcOptions>()
+            ?? new OidcOptions();
+        var env = httpContext.RequestServices.GetService<Microsoft.Extensions.Hosting.IHostEnvironment>();
+
+        var configuredBaseUrl =
+            (!string.IsNullOrWhiteSpace(oidc.PublicBaseUrl) ? oidc.PublicBaseUrl.TrimEnd('/') : null)
+            ?? (!string.IsNullOrWhiteSpace(oidc.Issuer) ? oidc.Issuer.TrimEnd('/') : null);
+
+        string baseUrl;
+        if (!string.IsNullOrWhiteSpace(configuredBaseUrl))
+        {
+            baseUrl = configuredBaseUrl;
+        }
+        else if (env?.IsDevelopment() == true)
+        {
+            var request = httpContext.Request;
+            baseUrl = $"{request.Scheme}://{request.Host}{request.PathBase}".TrimEnd('/');
+        }
+        else
+        {
+            throw new InvalidOperationException("Oidc:PublicBaseUrl or Oidc:Issuer must be configured outside Development to build invitation links.");
+        }
+
+        return $"{baseUrl}/invitations/{Uri.EscapeDataString(token)}";
     }
 
     // ── Tenant registration settings ───────────────────────────────────────
@@ -1907,6 +1970,8 @@ public static class AdminApiEndpointMappingExtensions
             Guid clientId,
             AuthDbContext db,
             ITenantAccessor tenantAccessor,
+            IAuthorizationService authorizationService,
+            HttpContext httpContext,
             ClientScopeAssignInput input,
             CancellationToken ct) =>
         {
@@ -1919,7 +1984,18 @@ public static class AdminApiEndpointMappingExtensions
                 .FirstOrDefaultAsync(c => c.Id == clientId && c.TenantId == currentTenantId.Value, ct);
             if (client is null)
                 return Results.Problem(statusCode: 404, title: "Client not found");
+            if (client.IsSystemClient)
+                return Results.Problem(statusCode: 403, title: "System clients cannot be modified");
             var scopeVal = input.ScopeName.Trim();
+            var isPlatformAdmin = (await authorizationService.AuthorizeAsync(httpContext.User, "platform-admin")).Succeeded;
+            if (!ClientProvisioning.MayAssignProtectedScope(scopeVal, isPlatformAdmin, MrWhoOidc.Auth.Services.Authorization.AdminApiAccess.ClientMayObtain(client)))
+                return Results.Problem(statusCode: 403, title: "Forbidden", detail: "Only a platform admin may assign this protected scope to an eligible client.");
+            var scopeExists = await db.Scopes
+                .IgnoreQueryFilters()
+                .AsNoTracking()
+                .AnyAsync(s => s.Name == scopeVal && (s.TenantId == null || s.TenantId == currentTenantId.Value), ct);
+            if (!scopeExists)
+                return Results.Problem(statusCode: 400, title: "Validation failed", detail: $"Unknown scope: {scopeVal}");
             var exists = await db.ClientScopes.AnyAsync(cs => cs.ClientId == clientId && cs.ScopeName == scopeVal, ct);
             if (exists)
                 return Results.Problem(statusCode: 409, title: "Conflict", detail: "Scope already assigned to this client");
@@ -1943,6 +2019,8 @@ public static class AdminApiEndpointMappingExtensions
                 .FirstOrDefaultAsync(c => c.Id == clientId && c.TenantId == currentTenantId.Value, ct);
             if (client is null)
                 return Results.Problem(statusCode: 404, title: "Client not found");
+            if (client.IsSystemClient)
+                return Results.Problem(statusCode: 403, title: "System clients cannot be modified");
             var assignment = await db.ClientScopes
                 .FirstOrDefaultAsync(cs => cs.ClientId == clientId && cs.ScopeName == scopeName, ct);
             if (assignment is null)
@@ -2762,7 +2840,7 @@ public static class AdminApiEndpointMappingExtensions
             // Activate immediately if requested
             if (request.ActivateImmediately)
             {
-                await clientStore.ActivateSecretAsync(secret.Id, username, ct);
+                await clientStore.ActivateSecretAsync(clientId, secret.Id, username, ct);
                 secret.ActivatedAtUtc = DateTime.UtcNow;
                 secret.ActivatedBy = username;
             }
@@ -2798,7 +2876,7 @@ public static class AdminApiEndpointMappingExtensions
             }
 
             var username = httpContext.User.Identity?.Name ?? "system";
-            var success = await clientStore.ActivateSecretAsync(secretId, username, ct);
+            var success = await clientStore.ActivateSecretAsync(clientId, secretId, username, ct);
 
             if (!success)
             {
@@ -2831,7 +2909,7 @@ public static class AdminApiEndpointMappingExtensions
             }
 
             var username = httpContext.User.Identity?.Name ?? "system";
-            var success = await clientStore.SetPrimarySecretAsync(secretId, username, ct);
+            var success = await clientStore.SetPrimarySecretAsync(clientId, secretId, username, ct);
 
             if (!success)
             {
@@ -2864,7 +2942,7 @@ public static class AdminApiEndpointMappingExtensions
             }
 
             var username = httpContext.User.Identity?.Name ?? "system";
-            var success = await clientStore.RevokeSecretAsync(secretId, username, ct);
+            var success = await clientStore.RevokeSecretAsync(clientId, secretId, username, ct);
 
             if (!success)
             {
@@ -2990,6 +3068,7 @@ public static class AdminApiEndpointMappingExtensions
             }
 
             logger.LogDebug("Serving icon {IconId} for tenant {TenantId}", icon.Id, tenantId);
+            httpContext.Response.Headers["X-Content-Type-Options"] = "nosniff";
             return Results.File(icon.FileData, icon.ContentType, icon.FileName);
         })
             .WithOperation(TenantAdminOperationKind.Read);

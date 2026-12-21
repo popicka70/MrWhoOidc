@@ -188,7 +188,27 @@ public class IndexModel : TenantAwarePageModel
         static string Escape(string? value)
         {
             var text = value ?? string.Empty;
+            if (NeedsFormulaNeutralization(text))
+            {
+                text = "'" + text;
+            }
             return $"\"{text.Replace("\"", "\"\"", StringComparison.Ordinal)}\"";
+        }
+
+        static bool NeedsFormulaNeutralization(string text)
+        {
+            if (text.Length == 0)
+            {
+                return false;
+            }
+
+            if (text[0] is '=' or '+' or '-' or '@' or '\t' or '\r')
+            {
+                return true;
+            }
+
+            var trimmed = text.TrimStart();
+            return trimmed.Length > 0 && trimmed[0] is '=' or '+' or '-' or '@';
         }
 
         var sb = new StringBuilder();

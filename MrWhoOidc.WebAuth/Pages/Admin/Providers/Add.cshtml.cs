@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.RazorPages;
 using Microsoft.AspNetCore.Mvc.Rendering;
+using Microsoft.Extensions.Hosting;
 using MrWhoOidc.Auth.MultiTenancy;
 using MrWhoOidc.Auth.Utils;
 using MrWhoOidc.Auth.Persistence;
@@ -18,7 +19,8 @@ public class AddModel(
     AuthDbContext db,
     IIdentityProviderValidator validator,
     ITenantAccessor tenantAccessor,
-    IMultiTenancyOptions multiTenancyOptions) : PageModel
+    IMultiTenancyOptions multiTenancyOptions,
+    IHostEnvironment environment) : PageModel
 {
     [BindProperty]
     public InputModel Input { get; set; } = new();
@@ -116,6 +118,12 @@ public class AddModel(
 
         // Remove template-specific validation errors for unselected templates
         RemoveUnusedTemplateValidationErrors();
+
+        var allowHttp = environment.IsDevelopment();
+        if (!TenantBranding.IsValidBrandingUrl(Input.LogoUrl, allowHttp))
+        {
+            ModelState.AddModelError("Input.LogoUrl", allowHttp ? "Logo URL must use http:// or https://." : "Logo URL must use https://.");
+        }
 
         if (!ModelState.IsValid)
             return Page();
@@ -552,9 +560,11 @@ public class AddModel(
         public string? ConfigJson { get; set; }
 
         [StringLength(20)]
+        [RegularExpression(@"^#([A-Fa-f0-9]{6}|[A-Fa-f0-9]{3})$", ErrorMessage = "Please enter a valid hex color (e.g., #007bff)")]
         public string? ButtonBackgroundColor { get; set; }
 
         [StringLength(20)]
+        [RegularExpression(@"^#([A-Fa-f0-9]{6}|[A-Fa-f0-9]{3})$", ErrorMessage = "Please enter a valid hex color (e.g., #ffffff)")]
         public string? ButtonTextColor { get; set; }
     }
 

@@ -327,16 +327,38 @@ public class EditModel(
             ModelState.AddModelError("NewScope", "Select a scope to add.");
             return Page();
         }
-        var exists = await db.Scopes.AnyAsync(s => s.Name == NewScope);
+        var scopeVal = NewScope.Trim();
+        var currentTenantId = TenantAccessor.CurrentTenant?.TenantId;
+        var client = await db.Clients.AsNoTracking()
+            .FirstOrDefaultAsync(c => c.Id == Id && c.TenantId == currentTenantId && !c.IsSystemClient);
+        if (client is null)
+        {
+            return NotFound();
+        }
+        var isPlatformAdmin = (await HttpContext.RequestServices
+            .GetRequiredService<IAuthorizationService>()
+            .AuthorizeAsync(User, "platform-admin")).Succeeded;
+        if (!ClientProvisioning.MayAssignProtectedScope(
+                scopeVal,
+                isPlatformAdmin,
+                MrWhoOidc.Auth.Services.Authorization.AdminApiAccess.ClientMayObtain(client)))
+        {
+            ModelState.AddModelError("NewScope", "Only a platform admin may assign this protected scope to an eligible client.");
+            return Page();
+        }
+        var exists = await db.Scopes
+            .IgnoreQueryFilters()
+            .AsNoTracking()
+            .AnyAsync(s => s.Name == scopeVal && (s.TenantId == null || s.TenantId == currentTenantId));
         if (!exists)
         {
             ModelState.AddModelError("NewScope", "Unknown scope.");
             return Page();
         }
-        var already = await db.ClientScopes.AnyAsync(cs => cs.ClientId == Id && cs.ScopeName == NewScope);
+        var already = await db.ClientScopes.AnyAsync(cs => cs.ClientId == Id && cs.ScopeName == scopeVal);
         if (!already)
         {
-            db.ClientScopes.Add(new ClientScope { ClientId = Id, ScopeName = NewScope });
+            db.ClientScopes.Add(new ClientScope { ClientId = Id, ScopeName = scopeVal });
             await db.SaveChangesAsync();
         }
         return TenantAwareRedirect($"/Admin/Clients/Edit/{Id}?tab=scopes");
@@ -1184,6 +1206,22 @@ public class EditModel(
 
         var client = await db.Clients.FirstOrDefaultAsync(c => c.Id == Id && c.TenantId == currentTenantId.Value);
         if (client is null) return NotFound();
+        if (client.IsSystemClient)
+        {
+            return Forbid();
+        }
+
+        var realmBelongsToTenant = await db.Realms.AsNoTracking()
+            .AnyAsync(r => r.Id == Input.RealmId && r.TenantId == client.TenantId);
+        if (!realmBelongsToTenant)
+        {
+            await LoadRealmsAsync();
+            await LoadScopesAsync(Id);
+            ModelState.AddModelError("Input.RealmId", "Selected realm does not belong to this tenant.");
+            KeyPreviews = BuildPreviews(Input.PublicJwksJson);
+            JwksStatus = ComputeJwksStatus(Input.PublicJwksJson);
+            return Page();
+        }
         // Capture old values for audit comparison
         var oldBclUri = client.BackChannelLogoutUri;
         var oldBclSess = client.BackChannelLogoutSessionRequired;
@@ -1902,7 +1940,7 @@ public class EditModel(
 
             if (SecretInput.ActivateImmediately)
             {
-                await clientStore.ActivateSecretAsync(secret.Id, username);
+                await clientStore.ActivateSecretAsync(Id, secret.Id, username);
             }
 
             await clientStore.InvalidateClientCacheAsync(client.ClientId, client.TenantId);
@@ -1939,7 +1977,7 @@ public class EditModel(
         try
         {
             var username = User.Identity?.Name ?? "system";
-            var success = await clientStore.ActivateSecretAsync(secretId, username);
+            var success = await clientStore.ActivateSecretAsync(Id, secretId, username);
 
             if (!success)
             {
@@ -1975,7 +2013,7 @@ public class EditModel(
         try
         {
             var username = User.Identity?.Name ?? "system";
-            var success = await clientStore.SetPrimarySecretAsync(secretId, username);
+            var success = await clientStore.SetPrimarySecretAsync(Id, secretId, username);
 
             if (!success)
             {
@@ -2011,7 +2049,7 @@ public class EditModel(
         try
         {
             var username = User.Identity?.Name ?? "system";
-            var success = await clientStore.RevokeSecretAsync(secretId, username);
+            var success = await clientStore.RevokeSecretAsync(Id, secretId, username);
 
             if (!success)
             {
@@ -2067,8 +2105,8 @@ public class EditModel(
             return false; // No tenant context
         }
 
-        // Check if client belongs to the current tenant
-        return await db.Clients.AnyAsync(c => c.Id == Id && c.TenantId == currentTenantId.Value);
+        // Check if client belongs to the current tenant and is mutable (system clients are read-only).
+        return await db.Clients.AnyAsync(c => c.Id == Id && c.TenantId == currentTenantId.Value && !c.IsSystemClient);
     }
 
     private static List<KeyPreview> BuildPreviews(string? jwksJson)

@@ -64,7 +64,12 @@ public class ImportModel(
             return NotFound();
         }
 
-        var manifestContent = await GetManifestContentAsync();
+        var (manifestContent, readError) = await GetManifestContentAsync();
+        if (readError != null)
+        {
+            ErrorMessage = readError;
+            return Page();
+        }
         if (manifestContent == null)
         {
             ErrorMessage = "Please upload a valid JSON manifest file or paste the JSON content.";
@@ -140,7 +145,12 @@ public class ImportModel(
             return NotFound();
         }
 
-        var manifestContent = await GetManifestContentAsync();
+        var (manifestContent, readError) = await GetManifestContentAsync();
+        if (readError != null)
+        {
+            ErrorMessage = readError;
+            return Page();
+        }
         if (manifestContent == null)
         {
             ErrorMessage = "Please upload a valid JSON manifest file or paste the JSON content.";
@@ -210,22 +220,44 @@ public class ImportModel(
         }
     }
 
-    private async Task<string?> GetManifestContentAsync()
+    private const int MaxManifestBytes = 5 * 1024 * 1024; // 5 MB cap on imported manifest payloads
+
+    private async Task<(string? Content, string? Error)> GetManifestContentAsync()
     {
         // If ManifestJson is provided directly, use it
         if (!string.IsNullOrWhiteSpace(ManifestJson))
         {
-            return ManifestJson;
+            if (ManifestJson.Length > MaxManifestBytes)
+            {
+                return (null, $"Manifest exceeds the maximum allowed size of {MaxManifestBytes / (1024 * 1024)} MB.");
+            }
+            return (ManifestJson, null);
         }
 
-        // Otherwise, try to read from uploaded file
+        // Otherwise, read from uploaded file with a strict byte/char cap
         if (ManifestFile != null && ManifestFile.Length > 0)
         {
+            if (ManifestFile.Length > MaxManifestBytes)
+            {
+                return (null, $"Manifest file exceeds the maximum allowed size of {MaxManifestBytes / (1024 * 1024)} MB.");
+            }
+
             using var reader = new StreamReader(ManifestFile.OpenReadStream());
-            return await reader.ReadToEndAsync();
+            var buffer = new char[8192];
+            var sb = new System.Text.StringBuilder();
+            int read;
+            while ((read = await reader.ReadAsync(buffer, 0, buffer.Length)) > 0)
+            {
+                if (sb.Length + read > MaxManifestBytes)
+                {
+                    return (null, $"Manifest file exceeds the maximum allowed size of {MaxManifestBytes / (1024 * 1024)} MB.");
+                }
+                sb.Append(buffer, 0, read);
+            }
+            return (sb.ToString(), null);
         }
 
-        return null;
+        return (null, null);
     }
 
     private static ConflictResolution ParseConflictResolutionEnum(string? value)

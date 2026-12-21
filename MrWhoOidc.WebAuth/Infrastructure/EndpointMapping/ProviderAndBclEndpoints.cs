@@ -25,6 +25,44 @@ namespace MrWhoOidc.WebAuth.Infrastructure.EndpointMapping;
 /// </summary>
 internal static class ProviderAndBclEndpoints
 {
+    internal sealed record CreateProviderInput(
+        string Name,
+        string? DisplayName = null,
+        IdentityProviderType Type = IdentityProviderType.Oidc,
+        bool Enabled = true,
+        bool IsDefault = false,
+        bool AllowRegistration = false,
+        string? LogoUrl = null,
+        int SortOrder = 0,
+        string? ConfigJson = null,
+        string? ButtonBackgroundColor = null,
+        string? ButtonTextColor = null);
+
+    private static string? ValidateProviderPresentation(
+        string? logoUrl,
+        string? buttonBackgroundColor,
+        string? buttonTextColor,
+        bool allowHttp)
+    {
+        if (!TenantBranding.IsValidBrandingUrl(logoUrl, allowHttp))
+        {
+            return allowHttp
+                ? "logoUrl must be an absolute http:// or https:// URL."
+                : "logoUrl must be an absolute https:// URL.";
+        }
+
+        if (!TenantBranding.IsValidHexColor(buttonBackgroundColor))
+        {
+            return "buttonBackgroundColor must be a valid hex color (e.g., #007bff).";
+        }
+
+        if (!TenantBranding.IsValidHexColor(buttonTextColor))
+        {
+            return "buttonTextColor must be a valid hex color (e.g., #ffffff).";
+        }
+
+        return null;
+    }
     /// <summary>
     /// Attaches a TenantAdminOperationRequirement to a RouteGroupBuilder route.
     /// </summary>
@@ -124,7 +162,8 @@ internal static class ProviderAndBclEndpoints
             AuthDbContext db,
             IIdentityProviderValidator validator,
             ITenantAccessor tenantAccessor,
-            IdentityProvider input,
+            Microsoft.Extensions.Hosting.IHostEnvironment env,
+            CreateProviderInput input,
             CancellationToken ct) =>
         {
             // Get current tenant ID - required for all providers
@@ -134,16 +173,40 @@ internal static class ProviderAndBclEndpoints
                 return Results.Problem(statusCode: 400, title: "Validation failed", detail: "Unable to determine current tenant context");
             }
 
-            input.Id = Guid.NewGuid();
-            input.TenantId = currentTenant.TenantId; // Always assign to current tenant
-            input.CreatedAt = DateTimeOffset.UtcNow;
-            input.UpdatedAt = DateTimeOffset.UtcNow;
-            var (ok, error) = await validator.ValidateAsync(input, ct);
+            var presentationError = ValidateProviderPresentation(
+                input.LogoUrl, input.ButtonBackgroundColor, input.ButtonTextColor, env.IsDevelopment());
+            if (presentationError is not null)
+            {
+                return Results.Problem(statusCode: 400, title: "Validation failed", detail: presentationError);
+            }
+
+            var entity = new IdentityProvider
+            {
+                Id = Guid.NewGuid(),
+                TenantId = currentTenant.TenantId, // Always assign to current tenant
+                Name = input.Name?.Trim() ?? string.Empty,
+                DisplayName = string.IsNullOrWhiteSpace(input.DisplayName) ? null : input.DisplayName.Trim(),
+                Type = input.Type,
+                Enabled = input.Enabled,
+                IsDefault = input.IsDefault,
+                AllowRegistration = input.AllowRegistration,
+                LogoUrl = string.IsNullOrWhiteSpace(input.LogoUrl) ? null : input.LogoUrl.Trim(),
+                LogoStorageType = string.IsNullOrWhiteSpace(input.LogoUrl)
+                    ? IdentityProviderLogoStorageType.None
+                    : IdentityProviderLogoStorageType.ExternalUrl,
+                SortOrder = input.SortOrder,
+                ConfigJson = input.ConfigJson,
+                ButtonBackgroundColor = string.IsNullOrWhiteSpace(input.ButtonBackgroundColor) ? null : input.ButtonBackgroundColor.Trim(),
+                ButtonTextColor = string.IsNullOrWhiteSpace(input.ButtonTextColor) ? null : input.ButtonTextColor.Trim(),
+                CreatedAt = DateTimeOffset.UtcNow,
+                UpdatedAt = DateTimeOffset.UtcNow
+            };
+            var (ok, error) = await validator.ValidateAsync(entity, ct);
             if (!ok) return Results.Problem(statusCode: 400, title: "Validation failed", detail: error);
 
-            db.IdentityProviders.Add(input);
+            db.IdentityProviders.Add(entity);
             await db.SaveChangesAsync(ct);
-            return Results.Created($"/admin/api/providers/{input.Id}", new { input.Id });
+            return Results.Created($"/admin/api/providers/{entity.Id}", new { entity.Id });
         })
             .WithOperation(TenantAdminOperationKind.Write);
 
@@ -153,6 +216,7 @@ internal static class ProviderAndBclEndpoints
             IIdentityProviderValidator validator,
             ITenantAccessor tenantAccessor,
             IAuthorizationService authorizationService,
+            Microsoft.Extensions.Hosting.IHostEnvironment env,
             HttpContext httpContext,
             IdentityProvider input,
             CancellationToken ct) =>
@@ -161,6 +225,13 @@ internal static class ProviderAndBclEndpoints
             if (!currentTenantId.HasValue)
             {
                 return Results.Problem(statusCode: 403, title: "No tenant context");
+            }
+
+            var presentationError = ValidateProviderPresentation(
+                input.LogoUrl, input.ButtonBackgroundColor, input.ButtonTextColor, env.IsDevelopment());
+            if (presentationError is not null)
+            {
+                return Results.Problem(statusCode: 400, title: "Validation failed", detail: presentationError);
             }
 
             var query = db.IdentityProviders.Where(p => p.Id == id && p.TenantId == currentTenantId.Value);
@@ -689,34 +760,62 @@ internal static class ProviderAndBclEndpoints
         group.MapPost("/providers", async (
             AuthDbContext db,
             IIdentityProviderValidator validator,
-            IdentityProvider input,
+            Microsoft.Extensions.Hosting.IHostEnvironment env,
+            CreateProviderInput input,
             CancellationToken ct) =>
         {
-            input.Id = Guid.NewGuid();
-            input.TenantId = null;
-            input.CreatedAt = DateTimeOffset.UtcNow;
-            input.UpdatedAt = DateTimeOffset.UtcNow;
-
-            if (!string.IsNullOrWhiteSpace(input.LogoUrl))
+            var presentationError = ValidateProviderPresentation(
+                input.LogoUrl, input.ButtonBackgroundColor, input.ButtonTextColor, env.IsDevelopment());
+            if (presentationError is not null)
             {
-                input.LogoStorageType = IdentityProviderLogoStorageType.ExternalUrl;
+                return Results.Problem(statusCode: 400, title: "Validation failed", detail: presentationError);
             }
 
-            var (ok, error) = await validator.ValidateAsync(input, ct);
+            var entity = new IdentityProvider
+            {
+                Id = Guid.NewGuid(),
+                TenantId = null,
+                Name = input.Name?.Trim() ?? string.Empty,
+                DisplayName = string.IsNullOrWhiteSpace(input.DisplayName) ? null : input.DisplayName.Trim(),
+                Type = input.Type,
+                Enabled = input.Enabled,
+                IsDefault = input.IsDefault,
+                AllowRegistration = input.AllowRegistration,
+                LogoUrl = string.IsNullOrWhiteSpace(input.LogoUrl) ? null : input.LogoUrl.Trim(),
+                LogoStorageType = string.IsNullOrWhiteSpace(input.LogoUrl)
+                    ? IdentityProviderLogoStorageType.None
+                    : IdentityProviderLogoStorageType.ExternalUrl,
+                SortOrder = input.SortOrder,
+                ConfigJson = input.ConfigJson,
+                ButtonBackgroundColor = string.IsNullOrWhiteSpace(input.ButtonBackgroundColor) ? null : input.ButtonBackgroundColor.Trim(),
+                ButtonTextColor = string.IsNullOrWhiteSpace(input.ButtonTextColor) ? null : input.ButtonTextColor.Trim(),
+                CreatedAt = DateTimeOffset.UtcNow,
+                UpdatedAt = DateTimeOffset.UtcNow
+            };
+
+            var (ok, error) = await validator.ValidateAsync(entity, ct);
             if (!ok) return Results.Problem(statusCode: 400, title: "Validation failed", detail: error);
 
-            db.IdentityProviders.Add(input);
+            db.IdentityProviders.Add(entity);
             await db.SaveChangesAsync(ct);
-            return Results.Created($"/platform-admin/api/providers/{input.Id}", new { input.Id, input.Name });
+            return Results.Created($"/platform-admin/api/providers/{entity.Id}", new { entity.Id, entity.Name });
         });
 
         group.MapPut("/providers/{id:guid}", async (
             Guid id,
             AuthDbContext db,
             IIdentityProviderValidator validator,
+            Microsoft.Extensions.Hosting.IHostEnvironment env,
             IdentityProvider input,
             CancellationToken ct) =>
         {
+            var presentationError = ValidateProviderPresentation(
+                input.LogoUrl, input.ButtonBackgroundColor, input.ButtonTextColor, env.IsDevelopment());
+            if (presentationError is not null)
+            {
+                return Results.Problem(statusCode: 400, title: "Validation failed", detail: presentationError);
+            }
+
             var entity = await db.IdentityProviders.FirstOrDefaultAsync(p => p.Id == id && p.TenantId == null, ct);
             if (entity is null) return Results.Problem(statusCode: 404, title: "Not Found");
 

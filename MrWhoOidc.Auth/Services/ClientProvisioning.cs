@@ -157,7 +157,8 @@ public static class ClientProvisioning
         AuthDbContext db,
         Client client,
         IEnumerable<string>? scopeNames,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool isPlatformAdmin = false)
     {
         ArgumentNullException.ThrowIfNull(db);
         ArgumentNullException.ThrowIfNull(client);
@@ -170,6 +171,15 @@ public static class ClientProvisioning
         if (requested.Count == 0)
         {
             requested = [.. DefaultScopes];
+        }
+
+        var clientMayObtainAdminApi = AdminApiAccess.ClientMayObtain(client);
+        requested = requested
+            .Where(scope => MayAssignProtectedScope(scope, isPlatformAdmin, clientMayObtainAdminApi))
+            .ToList();
+        if (requested.Count == 0)
+        {
+            return [];
         }
 
         await EnsureStandardScopesExistAsync(db, requested, ct).ConfigureAwait(false);
@@ -225,7 +235,8 @@ public static class ClientProvisioning
         AuthDbContext db,
         Client client,
         IEnumerable<string>? scopeNames,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool isPlatformAdmin = false)
     {
         ArgumentNullException.ThrowIfNull(db);
         ArgumentNullException.ThrowIfNull(client);
@@ -240,7 +251,7 @@ public static class ClientProvisioning
             requested = [.. DefaultScopes];
         }
 
-        var assigned = await AssignScopesAsync(db, client, requested, ct).ConfigureAwait(false);
+        var assigned = await AssignScopesAsync(db, client, requested, ct, isPlatformAdmin).ConfigureAwait(false);
 
         var requestedSet = requested.ToHashSet(StringComparer.Ordinal);
         var existing = await db.ClientScopes
