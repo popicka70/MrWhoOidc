@@ -311,7 +311,8 @@ public static class AuthServiceCollectionExtensions
             sp.GetRequiredService<IKeyStore>(),
             sp.GetRequiredService<ITenantAccessor>(),
             sp.GetRequiredService<ILogger<KeyRotationService>>(),
-            sp.GetRequiredService<ISecretProtector>()));
+            sp.GetRequiredService<ISecretProtector>(),
+            sp.GetService<ICachedKeyProvider>()));
         services.AddOptions<ClientSecretExpiryMonitorOptions>();
         services.AddHostedService<KeyRotationHostedService>();
         services.AddHostedService<ClientSecretExpiryMonitor>();

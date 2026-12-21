@@ -262,7 +262,9 @@
   {
     "Pattern": "/admin/api/clients/{id:guid}/export",
     "Methods": "GET",
-    "RateLimiters": [],
+    "RateLimiters": [
+      "rl-admin"
+    ],
     "Authz": "tenant-admin",
     "HasAntiforgery": false,
     "HasCors": false,
@@ -271,7 +273,9 @@
   {
     "Pattern": "/admin/api/clients/{id:guid}/export/preview",
     "Methods": "GET",
-    "RateLimiters": [],
+    "RateLimiters": [
+      "rl-admin"
+    ],
     "Authz": "tenant-admin",
     "HasAntiforgery": false,
     "HasCors": false,
@@ -280,7 +284,9 @@
   {
     "Pattern": "/admin/api/clients/import/",
     "Methods": "POST",
-    "RateLimiters": [],
+    "RateLimiters": [
+      "rl-admin"
+    ],
     "Authz": "tenant-admin",
     "HasAntiforgery": true,
     "HasCors": false,
@@ -289,7 +295,9 @@
   {
     "Pattern": "/admin/api/clients/import/preview",
     "Methods": "POST",
-    "RateLimiters": [],
+    "RateLimiters": [
+      "rl-admin"
+    ],
     "Authz": "tenant-admin",
     "HasAntiforgery": true,
     "HasCors": false,
@@ -298,7 +306,9 @@
   {
     "Pattern": "/admin/api/configuration-audit/",
     "Methods": "GET",
-    "RateLimiters": [],
+    "RateLimiters": [
+      "rl-admin"
+    ],
     "Authz": "tenant-admin",
     "HasAntiforgery": false,
     "HasCors": false,
@@ -307,7 +317,9 @@
   {
     "Pattern": "/admin/api/configuration-audit/{id:guid}",
     "Methods": "GET",
-    "RateLimiters": [],
+    "RateLimiters": [
+      "rl-admin"
+    ],
     "Authz": "tenant-admin",
     "HasAntiforgery": false,
     "HasCors": false,
@@ -448,7 +460,9 @@
   {
     "Pattern": "/admin/api/platform/tenants/{slug}/export",
     "Methods": "GET",
-    "RateLimiters": [],
+    "RateLimiters": [
+      "rl-admin"
+    ],
     "Authz": "platform-admin",
     "HasAntiforgery": false,
     "HasCors": false,
@@ -457,7 +471,9 @@
   {
     "Pattern": "/admin/api/platform/tenants/{slug}/export/preview",
     "Methods": "GET",
-    "RateLimiters": [],
+    "RateLimiters": [
+      "rl-admin"
+    ],
     "Authz": "platform-admin",
     "HasAntiforgery": false,
     "HasCors": false,
@@ -466,7 +482,9 @@
   {
     "Pattern": "/admin/api/platform/tenants/import/",
     "Methods": "POST",
-    "RateLimiters": [],
+    "RateLimiters": [
+      "rl-admin"
+    ],
     "Authz": "platform-admin",
     "HasAntiforgery": true,
     "HasCors": false,
@@ -475,7 +493,9 @@
   {
     "Pattern": "/admin/api/platform/tenants/import/preview",
     "Methods": "POST",
-    "RateLimiters": [],
+    "RateLimiters": [
+      "rl-admin"
+    ],
     "Authz": "platform-admin",
     "HasAntiforgery": true,
     "HasCors": false,
@@ -539,7 +559,9 @@
   {
     "Pattern": "/admin/api/providers/{id:guid}/export",
     "Methods": "GET",
-    "RateLimiters": [],
+    "RateLimiters": [
+      "rl-admin"
+    ],
     "Authz": "tenant-admin",
     "HasAntiforgery": false,
     "HasCors": false,
@@ -548,7 +570,9 @@
   {
     "Pattern": "/admin/api/providers/{id:guid}/export/preview",
     "Methods": "GET",
-    "RateLimiters": [],
+    "RateLimiters": [
+      "rl-admin"
+    ],
     "Authz": "tenant-admin",
     "HasAntiforgery": false,
     "HasCors": false,
@@ -645,7 +669,9 @@
   {
     "Pattern": "/admin/api/providers/import/",
     "Methods": "POST",
-    "RateLimiters": [],
+    "RateLimiters": [
+      "rl-admin"
+    ],
     "Authz": "tenant-admin",
     "HasAntiforgery": true,
     "HasCors": false,
@@ -654,7 +680,9 @@
   {
     "Pattern": "/admin/api/providers/import/preview",
     "Methods": "POST",
-    "RateLimiters": [],
+    "RateLimiters": [
+      "rl-admin"
+    ],
     "Authz": "tenant-admin",
     "HasAntiforgery": true,
     "HasCors": false,
@@ -751,7 +779,9 @@
   {
     "Pattern": "/admin/api/realms/{id:guid}/export",
     "Methods": "GET",
-    "RateLimiters": [],
+    "RateLimiters": [
+      "rl-admin"
+    ],
     "Authz": "tenant-admin",
     "HasAntiforgery": false,
     "HasCors": false,
@@ -760,7 +790,9 @@
   {
     "Pattern": "/admin/api/realms/{id:guid}/export/preview",
     "Methods": "GET",
-    "RateLimiters": [],
+    "RateLimiters": [
+      "rl-admin"
+    ],
     "Authz": "tenant-admin",
     "HasAntiforgery": false,
     "HasCors": false,
@@ -769,7 +801,9 @@
   {
     "Pattern": "/admin/api/realms/import/",
     "Methods": "POST",
-    "RateLimiters": [],
+    "RateLimiters": [
+      "rl-admin"
+    ],
     "Authz": "tenant-admin",
     "HasAntiforgery": true,
     "HasCors": false,
@@ -778,7 +812,9 @@
   {
     "Pattern": "/admin/api/realms/import/preview",
     "Methods": "POST",
-    "RateLimiters": [],
+    "RateLimiters": [
+      "rl-admin"
+    ],
     "Authz": "tenant-admin",
     "HasAntiforgery": true,
     "HasCors": false,
@@ -2262,7 +2298,9 @@
   {
     "Pattern": "/t/{slug}/admin/api/clients/{id:guid}/export",
     "Methods": "GET",
-    "RateLimiters": [],
+    "RateLimiters": [
+      "rl-admin"
+    ],
     "Authz": "tenant-admin",
     "HasAntiforgery": false,
     "HasCors": false,
@@ -2271,7 +2309,9 @@
   {
     "Pattern": "/t/{slug}/admin/api/clients/{id:guid}/export/preview",
     "Methods": "GET",
-    "RateLimiters": [],
+    "RateLimiters": [
+      "rl-admin"
+    ],
     "Authz": "tenant-admin",
     "HasAntiforgery": false,
     "HasCors": false,
@@ -2280,7 +2320,9 @@
   {
     "Pattern": "/t/{slug}/admin/api/configuration-audit/",
     "Methods": "GET",
-    "RateLimiters": [],
+    "RateLimiters": [
+      "rl-admin"
+    ],
     "Authz": "tenant-admin",
     "HasAntiforgery": false,
     "HasCors": false,
@@ -2289,7 +2331,9 @@
   {
     "Pattern": "/t/{slug}/admin/api/configuration-audit/{id:guid}",
     "Methods": "GET",
-    "RateLimiters": [],
+    "RateLimiters": [
+      "rl-admin"
+    ],
     "Authz": "tenant-admin",
     "HasAntiforgery": false,
     "HasCors": false,
@@ -2485,7 +2529,9 @@
   {
     "Pattern": "/t/{slug}/admin/api/providers/{id:guid}/export",
     "Methods": "GET",
-    "RateLimiters": [],
+    "RateLimiters": [
+      "rl-admin"
+    ],
     "Authz": "tenant-admin",
     "HasAntiforgery": false,
     "HasCors": false,
@@ -2494,7 +2540,9 @@
   {
     "Pattern": "/t/{slug}/admin/api/providers/{id:guid}/export/preview",
     "Methods": "GET",
-    "RateLimiters": [],
+    "RateLimiters": [
+      "rl-admin"
+    ],
     "Authz": "tenant-admin",
     "HasAntiforgery": false,
     "HasCors": false,
@@ -2679,7 +2727,9 @@
   {
     "Pattern": "/t/{slug}/admin/api/realms/{id:guid}/export",
     "Methods": "GET",
-    "RateLimiters": [],
+    "RateLimiters": [
+      "rl-admin"
+    ],
     "Authz": "tenant-admin",
     "HasAntiforgery": false,
     "HasCors": false,
@@ -2688,7 +2738,9 @@
   {
     "Pattern": "/t/{slug}/admin/api/realms/{id:guid}/export/preview",
     "Methods": "GET",
-    "RateLimiters": [],
+    "RateLimiters": [
+      "rl-admin"
+    ],
     "Authz": "tenant-admin",
     "HasAntiforgery": false,
     "HasCors": false,

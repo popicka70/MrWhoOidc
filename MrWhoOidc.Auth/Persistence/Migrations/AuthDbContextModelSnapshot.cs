@@ -2856,6 +2856,11 @@ namespace MrWhoOidc.Auth.Persistence.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex("PlatformAdminUserAccountId")
+                        .IsUnique()
+                        .HasDatabaseName("UX_TenantSupportAccessSessions_Active_PlatformAdmin")
+                        .HasFilter("\"Status\" = 0");
+
                     b.HasIndex("TenantId");
 
                     b.HasIndex("Status", "ExpiresAt");
@@ -3325,9 +3330,22 @@ namespace MrWhoOidc.Auth.Persistence.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex("HelperUserAccountId")
+                        .IsUnique()
+                        .HasDatabaseName("UX_UserAssistanceSessions_Active_Helper")
+                        .HasFilter("\"Status\" = 1");
+
                     b.HasIndex("InvitationTokenHash");
 
-                    b.HasIndex("TargetOpSessionId");
+                    b.HasIndex("RequesterUserId")
+                        .IsUnique()
+                        .HasDatabaseName("UX_UserAssistanceSessions_Open_Requester")
+                        .HasFilter("\"Status\" IN (0, 1)");
+
+                    b.HasIndex("TargetOpSessionId")
+                        .IsUnique()
+                        .HasDatabaseName("UX_UserAssistanceSessions_TargetOpSessionId")
+                        .HasFilter("\"TargetOpSessionId\" IS NOT NULL");
 
                     b.HasIndex("HelperUserAccountId", "Status");
 
@@ -3496,8 +3514,18 @@ namespace MrWhoOidc.Auth.Persistence.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex("ActorUserAccountId")
+                        .IsUnique()
+                        .HasDatabaseName("UX_UserImpersonationSessions_Active_Actor")
+                        .HasFilter("\"Status\" = 0");
+
                     b.HasIndex("TargetOpSessionId")
                         .IsUnique();
+
+                    b.HasIndex("TargetUserId")
+                        .IsUnique()
+                        .HasDatabaseName("UX_UserImpersonationSessions_Active_Target")
+                        .HasFilter("\"Status\" = 0");
 
                     b.HasIndex("Status", "ExpiresAt");
 

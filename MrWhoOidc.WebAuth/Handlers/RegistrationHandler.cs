@@ -447,8 +447,10 @@ public sealed partial class RegistrationHandler(
 
         // Get tenant's active signing algorithm for crypto validation
         var activeSigningAlg = await db.SigningKeys
-            .Where(k => k.TenantId == tenantId)
+            .AsNoTracking()
+            .Where(k => k.TenantId == tenantId && k.Use == "sig" && k.RetiredAt == null)
             .OrderByDescending(k => k.CreatedAt)
+            .ThenByDescending(k => k.Id)
             .Select(k => k.Alg)
             .FirstOrDefaultAsync();
 
