@@ -60,6 +60,11 @@ public class EmailsModel(AuthDbContext db, IEmailConfirmationWorkflow emailWorkf
 
     public async Task<IActionResult> OnPostAddAsync()
     {
+        if (RecentAuthentication.IsOverlayActive(HttpContext))
+        {
+            return Forbid();
+        }
+
         var user = await GetCurrentUserAsync();
         if (user is null) return RedirectToPage("/Login", new { returnUrl = Url.Page("/Account/Emails") });
 
@@ -158,6 +163,11 @@ public class EmailsModel(AuthDbContext db, IEmailConfirmationWorkflow emailWorkf
 
     public async Task<IActionResult> OnPostRemoveAsync(Guid emailId)
     {
+        if (RecentAuthentication.IsOverlayActive(HttpContext))
+        {
+            return Forbid();
+        }
+
         var user = await GetCurrentUserAsync();
         if (user is null) return RedirectToPage("/Login", new { returnUrl = Url.Page("/Account/Emails") });
 

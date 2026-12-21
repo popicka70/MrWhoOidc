@@ -272,64 +272,27 @@ public sealed class AuthorizationCodeExchanger(
                 // Real user impersonation and consent-based assistance both use the target OP session id as
                 // `sid`. They are mutually exclusive; resolve the security metadata before role claims so the
                 // intersection role filter can be applied at the query.
-                UserImpersonationSession? impersonation = null;
-                string? impersonationActJson = null;
-                UserAssistanceSession? assistance = null;
-                string? assistanceActJson = null;
-                HashSet<Guid>? assistanceEffectiveRoleIds = null;
-                if (Guid.TryParse(entity.Sid, out var codeSessionId))
+                var codeSessionId = Guid.TryParse(entity.Sid, out var parsedCodeSid) ? parsedCodeSid : (Guid?)null;
+                var overlayResult = await TargetSessionOverlayResolver.ResolveAsync(
+                    db,
+                    codeSessionId,
+                    settings,
+                    assistanceRoleResolver,
+                    ct).ConfigureAwait(false);
+                if (!overlayResult.Allowed)
                 {
-                    impersonation = await db.UserImpersonationSessions
-                        .IgnoreQueryFilters()
-                        .AsNoTracking()
-                        .Where(s => s.TargetOpSessionId == codeSessionId
-                                    && s.Status == UserImpersonationStatus.Active
-                                    && s.ExpiresAt > DateTimeOffset.UtcNow)
-                        .FirstOrDefaultAsync(ct)
-                        .ConfigureAwait(false);
-                    if (impersonation is not null)
-                    {
-                        impersonationActJson = JsonSerializer.Serialize(new
+                    return (false,
+                        new
                         {
-                            sub = impersonation.ActorUserAccountId.ToString()
-                        });
-                    }
-                    else
-                    {
-                        assistance = await db.UserAssistanceSessions
-                            .IgnoreQueryFilters()
-                            .AsNoTracking()
-                            .Where(s => s.TargetOpSessionId == codeSessionId
-                                        && s.Status == UserAssistanceStatus.Active
-                                        && s.SessionExpiresAt > DateTimeOffset.UtcNow)
-                            .FirstOrDefaultAsync(ct)
-                            .ConfigureAwait(false);
-
-                        if (assistance is not null)
-                        {
-                            var assistanceSettings = AssistanceSettingsResolver.Resolve(settings.Assistance);
-                            if (assistance.Mode == UserAssistanceMode.ReadOnly
-                                && assistanceSettings.ReadOnlyTokenPolicy == AssistanceReadOnlyTokenPolicy.Deny)
-                            {
-                                return (false,
-                                    new
-                                    {
-                                        error = OAuthConstants.ErrorCodes.InvalidGrant,
-                                        error_description = "Read-only assistance cannot issue tokens for this tenant."
-                                    },
-                                    OAuthConstants.ErrorCodes.InvalidGrant,
-                                    400);
-                            }
-
-                            assistanceActJson = JsonSerializer.Serialize(new
-                            {
-                                sub = assistance.HelperUserAccountId.ToString()
-                            });
-                            assistanceEffectiveRoleIds = await GetEffectiveRoleIdsAsync(assistance, ct)
-                                .ConfigureAwait(false);
-                        }
-                    }
+                            error = OAuthConstants.ErrorCodes.InvalidGrant,
+                            error_description = overlayResult.ErrorDescription ?? "Session is no longer active."
+                        },
+                        OAuthConstants.ErrorCodes.InvalidGrant,
+                        400);
                 }
+
+                var overlay = overlayResult.Overlay;
+                var assistanceEffectiveRoleIds = overlay.AssistanceEffectiveRoleIds;
 
                 string[] roleNames = Array.Empty<string>();
                 if (client is not null && scopes.Contains("roles"))
@@ -359,22 +322,30 @@ public sealed class AuthorizationCodeExchanger(
                 }
 
                 // Login context persisted on the code row at /authorize (works on any replica, survives restarts).
-                var upstreamIdp = entity.UpstreamIdp;
-                var upstreamAcr = entity.UpstreamAcr;
+                var upstreamIdp = overlay.IsActive ? overlay.Idp : entity.UpstreamIdp;
+                var upstreamAcr = overlay.IsActive ? overlay.Acr : entity.UpstreamAcr;
                 var upstreamAmrStr = entity.UpstreamAmr;
-                var upstreamAmrs = string.IsNullOrWhiteSpace(upstreamAmrStr)
-                    ? Array.Empty<string>()
-                    : upstreamAmrStr.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                var upstreamAmrs = overlay.IsActive
+                    ? overlay.Amr
+                    : string.IsNullOrWhiteSpace(upstreamAmrStr)
+                        ? Array.Empty<string>()
+                        : upstreamAmrStr.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
                 var mappedClaims = string.IsNullOrWhiteSpace(entity.MappedClaimsJson)
                     ? new Dictionary<string, string>()
                     : JsonSerializer.Deserialize<Dictionary<string, string>>(entity.MappedClaimsJson) ?? new Dictionary<string, string>();
 
                 var combinedAmr = new HashSet<string>(StringComparer.Ordinal);
-                if (authOptions.Value.EmitAmrInAccessToken || authOptions.Value.EmitAmrInIdToken)
+                if (overlay.IsActive)
+                {
+                    foreach (var a in overlay.Amr) combinedAmr.Add(a);
+                }
+                else if (authOptions.Value.EmitAmrInAccessToken || authOptions.Value.EmitAmrInIdToken)
                 {
                     foreach (var a in upstreamAmrs) combinedAmr.Add(a);
-                    if (mappedClaims.TryGetValue("amr", out var mappedAmr) && !string.IsNullOrWhiteSpace(mappedAmr))
+                    if (mappedClaims.TryGetValue("amr", out var mappedAmr)
+                        && !string.IsNullOrWhiteSpace(mappedAmr)
+                        && await IsUpstreamAuthenticationContextTrustedAsync(entity.UpstreamIdp, entity.TenantId, ct).ConfigureAwait(false))
                     {
                         foreach (var a in mappedAmr.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
                             combinedAmr.Add(a);
@@ -390,7 +361,7 @@ public sealed class AuthorizationCodeExchanger(
                 {
                     var jti = Guid.NewGuid().ToString("N");
                     var raw = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
-                    accessTokenRow = await PersistOpaqueAccessAsync(entity.UserId, request.ClientId, audience, scopes, jti, raw, accessTokenLifetime, request.DpopJkt, request.MtlsX5tS256, entity.TenantId, request.IpAddress, request.UserAgent, ct).ConfigureAwait(false);
+                    accessTokenRow = await PersistOpaqueAccessAsync(entity.UserId, request.ClientId, audience, scopes, jti, raw, accessTokenLifetime, request.DpopJkt, request.MtlsX5tS256, entity.TenantId, request.IpAddress, request.UserAgent, codeSessionId, overlay.ActJson, ct).ConfigureAwait(false);
                     accessToken = raw;
                 }
                 else
@@ -447,39 +418,10 @@ public sealed class AuthorizationCodeExchanger(
                         claimsList.Add(new System.Security.Claims.Claim("license", licenseJson));
                     }
 
-                    if (impersonation is not null)
-                    {
-                        claimsList.Add(new System.Security.Claims.Claim(
-                            "act", impersonationActJson!, System.IdentityModel.Tokens.Jwt.JsonClaimValueTypes.Json));
-                        claimsList.Add(new System.Security.Claims.Claim(
-                            "impersonation_id", impersonation.Id.ToString()));
-                    }
-                    else if (assistance is not null)
-                    {
-                        claimsList.Add(new System.Security.Claims.Claim(
-                            "act", assistanceActJson!, System.IdentityModel.Tokens.Jwt.JsonClaimValueTypes.Json));
-                        claimsList.Add(new System.Security.Claims.Claim(
-                            UserAssistanceConstants.AssistanceId, assistance.Id.ToString()));
-                        claimsList.Add(new System.Security.Claims.Claim(
-                            UserAssistanceConstants.AssistanceMode,
-                            assistance.Mode == UserAssistanceMode.ReadOnly
-                                ? UserAssistanceClaimTypes.ReadOnlyMode
-                                : UserAssistanceClaimTypes.ReadWriteMode));
-                        // The effective role set lets bearer-token authorization handlers enforce intersection
-                        // mode without re-querying the requester's full role assignments.
-                        claimsList.Add(new System.Security.Claims.Claim(
-                            UserAssistanceClaimTypes.EffectiveRoleIds,
-                            UserAssistanceRoleResolver.SerializeRoleIds(
-                                (IEnumerable<Guid>?)assistanceEffectiveRoleIds ?? Array.Empty<Guid>())));
-                    }
+                    TargetSessionOverlayResolver.ApplyAccessTokenClaims(claimsList, overlay);
 
                     accessToken = await jwt.CreateJwtAsync(request.Issuer, audience, claimsList, DateTimeOffset.UtcNow.Add(accessTokenLifetime), tokenType: SecurityConstants.JwtTokenTypes.AtJwt, ct: ct).ConfigureAwait(false);
-                    accessTokenRow = await PersistJwtAccessAsync(entity.UserId, request.ClientId, audience, scopes, accessTokenJti, accessToken, accessTokenLifetime, request.DpopJkt, request.MtlsX5tS256, entity.TenantId, request.IpAddress, request.UserAgent, ct).ConfigureAwait(false);
-                }
-
-                if (opaqueEnabled && impersonation is not null)
-                {
-                    accessTokenRow.ActJson = impersonationActJson;
+                    accessTokenRow = await PersistJwtAccessAsync(entity.UserId, request.ClientId, audience, scopes, accessTokenJti, accessToken, accessTokenLifetime, request.DpopJkt, request.MtlsX5tS256, entity.TenantId, request.IpAddress, request.UserAgent, codeSessionId, overlay.ActJson, ct).ConfigureAwait(false);
                 }
 
                 var activeKey = await keyProvider.GetActiveSigningKeyAsync(ct).ConfigureAwait(false);
@@ -744,24 +686,10 @@ public sealed class AuthorizationCodeExchanger(
 
                 // The actor marker is added after claim constraints: it is security metadata and must not be
                 // dropped by a client's claims parameter or by RestrictIdTokenClaimsToClaimsRequest.
-                if (impersonation is not null)
+                if (overlay.IsActive)
                 {
-                    idClaims.Add(new System.Security.Claims.Claim(
-                        "act", impersonationActJson!, System.IdentityModel.Tokens.Jwt.JsonClaimValueTypes.Json));
-                    idClaims.Add(new System.Security.Claims.Claim(
-                        "impersonation_id", impersonation.Id.ToString()));
-                }
-                else if (assistance is not null)
-                {
-                    idClaims.Add(new System.Security.Claims.Claim(
-                        "act", assistanceActJson!, System.IdentityModel.Tokens.Jwt.JsonClaimValueTypes.Json));
-                    idClaims.Add(new System.Security.Claims.Claim(
-                        UserAssistanceConstants.AssistanceId, assistance.Id.ToString()));
-                    idClaims.Add(new System.Security.Claims.Claim(
-                        UserAssistanceConstants.AssistanceMode,
-                        assistance.Mode == UserAssistanceMode.ReadOnly
-                            ? UserAssistanceClaimTypes.ReadOnlyMode
-                            : UserAssistanceClaimTypes.ReadWriteMode));
+                    TargetSessionOverlayResolver.ApplyOverlayAssurance(idClaims, overlay);
+                    TargetSessionOverlayResolver.ApplyIdTokenClaims(idClaims, overlay);
                 }
 
                  var idToken = ReferenceEquals(idTokenSigningKey, activeKey)
@@ -1008,17 +936,40 @@ public sealed class AuthorizationCodeExchanger(
         return signedTokens.Count > 0 ? signedTokens : null;
     }
 
-    private async Task<HashSet<Guid>> GetEffectiveRoleIdsAsync(UserAssistanceSession session, CancellationToken ct)
+    private async Task<bool> IsUpstreamAuthenticationContextTrustedAsync(string? upstreamIdp, Guid tenantId, CancellationToken ct)
     {
-        if (assistanceRoleResolver is not null)
+        if (string.IsNullOrWhiteSpace(upstreamIdp) || string.Equals(upstreamIdp, "local", StringComparison.OrdinalIgnoreCase))
         {
-            return await assistanceRoleResolver.GetEffectiveRoleIdsAsync(session, ct).ConfigureAwait(false);
+            return false;
         }
 
-        return UserAssistanceRoleResolver.ParseRoleIds(session.EffectiveRoleIdsJson);
+        var configJson = await db.IdentityProviders
+            .IgnoreQueryFilters()
+            .AsNoTracking()
+            .Where(p => p.Name == upstreamIdp && (p.TenantId == tenantId || p.TenantId == null))
+            .OrderByDescending(p => p.TenantId.HasValue)
+            .Select(p => p.ConfigJson)
+            .FirstOrDefaultAsync(ct)
+            .ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(configJson))
+        {
+            return false;
+        }
+
+        try
+        {
+            var cfg = JsonSerializer.Deserialize<IdentityProviders.OidcProviderConfig>(
+                configJson,
+                new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+            return cfg?.TrustUpstreamAuthenticationContext == true;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
     }
 
-    private async Task<Persistence.Token> PersistJwtAccessAsync(Guid userId, string clientId, string audience, string[] scopes, string? jti, string rawToken, TimeSpan lifetime, string? cnfJkt, string? cnfX5tS256, Guid tenantId, string? ipAddress, string? userAgent, CancellationToken ct)
+    private async Task<Persistence.Token> PersistJwtAccessAsync(Guid userId, string clientId, string audience, string[] scopes, string? jti, string rawToken, TimeSpan lifetime, string? cnfJkt, string? cnfX5tS256, Guid tenantId, string? ipAddress, string? userAgent, Guid? sessionId, string? actJson, CancellationToken ct)
     {
         var hash = CryptoHelper.ComputeSha256Base64(rawToken);
         var entity = new Persistence.Token
@@ -1033,6 +984,8 @@ public sealed class AuthorizationCodeExchanger(
             Jti = jti,
             CnfJkt = cnfJkt,
             CnfX5tS256 = cnfX5tS256,
+            SessionId = sessionId,
+            ActJson = actJson,
             ExpiresAt = DateTimeOffset.UtcNow.Add(lifetime),
             IpAddress = ipAddress,
             UserAgent = userAgent
@@ -1042,7 +995,7 @@ public sealed class AuthorizationCodeExchanger(
         return entity;
     }
 
-    private async Task<Persistence.Token> PersistOpaqueAccessAsync(Guid userId, string clientId, string audience, string[] scopes, string jti, string rawToken, TimeSpan lifetime, string? cnfJkt, string? cnfX5tS256, Guid tenantId, string? ipAddress, string? userAgent, CancellationToken ct)
+    private async Task<Persistence.Token> PersistOpaqueAccessAsync(Guid userId, string clientId, string audience, string[] scopes, string jti, string rawToken, TimeSpan lifetime, string? cnfJkt, string? cnfX5tS256, Guid tenantId, string? ipAddress, string? userAgent, Guid? sessionId, string? actJson, CancellationToken ct)
     {
         var hash = CryptoHelper.ComputeSha256Base64(rawToken);
         var entity = new Persistence.Token
@@ -1057,6 +1010,8 @@ public sealed class AuthorizationCodeExchanger(
             Jti = jti,
             CnfJkt = cnfJkt,
             CnfX5tS256 = cnfX5tS256,
+            SessionId = sessionId,
+            ActJson = actJson,
             ExpiresAt = DateTimeOffset.UtcNow.Add(lifetime),
             IpAddress = ipAddress,
             UserAgent = userAgent

@@ -137,6 +137,15 @@ public class LoginModel(
             return RedirectToPage("/PlatformAdmin/UserImpersonation/Index");
         }
 
+        var assistanceService = HttpContext.RequestServices?.GetService<IUserAssistanceService>();
+        if (User.Identity?.IsAuthenticated == true
+            && assistanceService is not null
+            && await assistanceService.GetInfoAsync(HttpContext) is not null)
+        {
+            TempData["Error"] = "End assistance before signing in as another user.";
+            return RedirectToPage("/Account/Assistance/Index");
+        }
+
         if (string.IsNullOrEmpty(ReturnUrl) && !string.IsNullOrEmpty(Ctx))
         {
             ReturnUrl = await continuationStore.TryGetAsync(Ctx, HttpContext.RequestAborted);

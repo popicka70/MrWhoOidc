@@ -3,6 +3,7 @@ using Microsoft.Extensions.Options;
 using MrWhoOidc.Auth.Options;
 using MrWhoOidc.Auth.Persistence;
 using MrWhoOidc.Auth.Protocols;
+using MrWhoOidc.Auth.Services.Assistance;
 using MrWhoOidc.Auth.Services.Authorization;
 using MrWhoOidc.Auth.Utils;
 using MrWhoOidc.Auth.Services.SubjectIdentifiers;
@@ -58,6 +59,24 @@ public sealed class DeviceCodeTokenFactory(
                 OAuthConstants.ErrorCodes.InvalidGrant,
                 400);
         }
+
+        // Enforce impersonation and consent-based assistance controls uniformly across Device and CIBA grants.
+        var overlayResult = await TargetSessionOverlayResolver.ResolveAsync(
+            db,
+            request.SessionId,
+            settings,
+            new UserAssistanceRoleResolver(db),
+            ct).ConfigureAwait(false);
+        if (!overlayResult.Allowed)
+        {
+            return (false,
+                new { error = OAuthConstants.ErrorCodes.InvalidGrant, error_description = overlayResult.ErrorDescription ?? "Session is no longer active." },
+                OAuthConstants.ErrorCodes.InvalidGrant,
+                400);
+        }
+
+        var overlay = overlayResult.Overlay;
+        var assistanceEffectiveRoleIds = overlay.AssistanceEffectiveRoleIds;
 
         // Filter scopes to allowed ones
         var allowedScopeNames = await db.ClientScopes.AsNoTracking()
@@ -174,21 +193,33 @@ public sealed class DeviceCodeTokenFactory(
         if (granted.Contains(OidcConstants.Scopes.Roles, StringComparer.OrdinalIgnoreCase) && client.TenantId != Guid.Empty)
         {
             var allRealms = client.IsSystemClient;
-            var roleNames = await (
+            var realmRolesQuery =
                 from assignment in db.UserRealmRoleAssignments.AsNoTracking()
                 where assignment.UserId == user.Id && assignment.IsActive
                     && (allRealms || assignment.RealmId == client.RealmId)
                 join role in db.Roles.AsNoTracking() on assignment.RoleId equals role.Id
                 join realm in db.Realms.AsNoTracking() on assignment.RealmId equals realm.Id
                 where role.IsActive && realm.TenantId == client.TenantId
-                select role.Name
-            ).Union(
+                select role;
+
+            var clientRolesQuery =
                 from assignment in db.UserClientRoleAssignments.AsNoTracking()
                 where assignment.UserId == user.Id && assignment.ClientId == client.Id && assignment.IsActive
                 join role in db.Roles.AsNoTracking() on assignment.RoleId equals role.Id
                 where role.IsActive
-                select role.Name
-            ).Distinct().ToArrayAsync(ct).ConfigureAwait(false);
+                select role;
+
+            if (assistanceEffectiveRoleIds is not null)
+            {
+                realmRolesQuery = realmRolesQuery.Where(role => assistanceEffectiveRoleIds.Contains(role.Id));
+                clientRolesQuery = clientRolesQuery.Where(role => assistanceEffectiveRoleIds.Contains(role.Id));
+            }
+
+            var roleNames = await realmRolesQuery.Select(role => role.Name)
+                .Union(clientRolesQuery.Select(role => role.Name))
+                .Distinct()
+                .ToArrayAsync(ct)
+                .ConfigureAwait(false);
 
             foreach (var roleName in roleNames)
             {
@@ -202,6 +233,9 @@ public sealed class DeviceCodeTokenFactory(
         {
             claims.Add(new("tenant_id", client.TenantId.ToString()));
         }
+
+        TargetSessionOverlayResolver.ApplyOverlayAssurance(claims, overlay);
+        TargetSessionOverlayResolver.ApplyAccessTokenClaims(claims, overlay);
 
         // Determine token lifetime
         var accessTokenLifetime = lifetimeResolver.ResolveAccessTokenLifetime(client, settings);
@@ -239,7 +273,8 @@ public sealed class DeviceCodeTokenFactory(
             IpAddress = request.IpAddress,
             UserAgent = request.UserAgent,
             // F1: the token belongs to the OP session that approved the request.
-            SessionId = request.SessionId
+            SessionId = request.SessionId,
+            ActJson = overlay.ActJson
         };
         db.Tokens.Add(accessTokenRow);
         await db.SaveChangesAsync(ct).ConfigureAwait(false);

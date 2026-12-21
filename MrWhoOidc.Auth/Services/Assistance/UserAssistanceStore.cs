@@ -278,11 +278,36 @@ public sealed class UserAssistanceStore(AuthDbContext db) : IUserAssistanceStore
             session.RevokedByLogout = false;
         }
 
-        var tokens = await db.Tokens
+        var sessionTokens = await db.Tokens
             .IgnoreQueryFilters()
-            .Where(t => t.SessionId == targetOpSessionId && t.RevokedAt == null)
+            .Where(t => t.SessionId == targetOpSessionId)
             .ToListAsync(ct)
             .ConfigureAwait(false);
+
+        var familyIds = sessionTokens
+            .Where(t => t.FamilyId.HasValue)
+            .Select(t => t.FamilyId!.Value)
+            .Distinct()
+            .ToList();
+
+        var tokens = sessionTokens.Where(t => t.RevokedAt == null).ToList();
+        if (familyIds.Count > 0)
+        {
+            var seenIds = tokens.Select(t => t.Id).ToHashSet();
+            var familyTokens = await db.Tokens
+                .IgnoreQueryFilters()
+                .Where(t => t.FamilyId.HasValue && familyIds.Contains(t.FamilyId.Value) && t.RevokedAt == null)
+                .ToListAsync(ct)
+                .ConfigureAwait(false);
+
+            foreach (var familyToken in familyTokens)
+            {
+                if (seenIds.Add(familyToken.Id))
+                {
+                    tokens.Add(familyToken);
+                }
+            }
+        }
 
         foreach (var token in tokens)
         {

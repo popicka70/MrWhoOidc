@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.EntityFrameworkCore;
 using MrWhoOidc.Auth.Persistence;
 using MrWhoOidc.Auth.Security;
+using MrWhoOidc.Auth.Services.Token;
 
 namespace MrWhoOidc.WebAuth.Security.Admin;
 
@@ -19,7 +20,9 @@ public sealed class AdminAuthorizationHandler : AuthorizationHandler<AdminRequir
     protected override async Task HandleRequirementAsync(AuthorizationHandlerContext context, AdminRequirement requirement)
     {
         if (context.User?.FindFirst(UserAssistanceClaimTypes.SessionId) is not null
-            || context.User?.FindFirst(UserAssistanceConstants.AssistanceId) is not null)
+            || context.User?.FindFirst(UserAssistanceConstants.AssistanceId) is not null
+            || context.User?.FindFirst(TargetSessionOverlayResolver.ImpersonationSessionClaim) is not null
+            || context.User?.FindFirst(TargetSessionOverlayResolver.ImpersonationIdClaim) is not null)
         {
             return;
         }

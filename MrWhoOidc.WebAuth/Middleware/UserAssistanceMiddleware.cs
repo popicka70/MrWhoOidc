@@ -45,11 +45,14 @@ public sealed class UserAssistanceMiddleware(
         }
 
         var tenant = tenantAccessor.CurrentTenant;
-        if (tenant is not null && tenant.TenantId != overlay.Session.TenantId)
+        if (tenant is null || tenant.TenantId != overlay.Session.TenantId)
         {
-            logger.LogWarning(
-                "Assistance session {SessionId} belongs to tenant {SessionTenant} but the request resolved {RequestTenant}; no overlay",
-                overlay.Session.Id, overlay.Session.TenantId, tenant.TenantId);
+            if (tenant is not null)
+            {
+                logger.LogWarning(
+                    "Assistance session {SessionId} belongs to tenant {SessionTenant} but the request resolved {RequestTenant}; no overlay",
+                    overlay.Session.Id, overlay.Session.TenantId, tenant.TenantId);
+            }
             await next(context).ConfigureAwait(false);
             return;
         }

@@ -10,6 +10,7 @@ using MrWhoOidc.Auth.Security;
 using MrWhoOidc.Auth.Services;
 using MrWhoOidc.Auth.Services.Impersonation;
 using MrWhoOidc.Auth.Services.SupportAccess;
+using MrWhoOidc.Auth.Services.Token;
 using MrWhoOidc.WebAuth.Observability;
 
 namespace MrWhoOidc.WebAuth.Services;
@@ -200,8 +201,29 @@ public sealed class UserImpersonationService(
             ?? actor.FindFirst("name")?.Value
             ?? "platform-admin";
 
-        // One elevated context at a time: support access and impersonation are mutually exclusive.
+        // One elevated context at a time: support access, impersonation, and assistance are mutually exclusive.
         var now = DateTimeOffset.UtcNow;
+        var resolvedMinutes = Math.Clamp(expiryMinutes ?? DefaultExpiryMinutes, 1, 60);
+        var expiresAt = now.AddMinutes(resolvedMinutes);
+
+        var actorAcr = actor.FindFirst(OidcConstants.Claims.Acr)?.Value;
+        var actorAmr = actor.Claims
+            .Where(c => c.Type == OidcConstants.Claims.Amr)
+            .Select(c => c.Value)
+            .Where(v => !string.IsNullOrWhiteSpace(v))
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+        var actorIdp = actor.FindFirst(OidcConstants.Claims.Idp)?.Value;
+        var ipHash = audit.HashValue(context.Connection.RemoteIpAddress?.ToString());
+        var userAgent = context.Request.Headers.UserAgent.ToString();
+
+        var isRelational = db.Database.IsRelational();
+        await using var tx = isRelational
+            ? await db.Database.BeginTransactionAsync(context.RequestAborted).ConfigureAwait(false)
+            : null;
+
+        var actorAccountKey = actorAccountId ?? actorUserId.Value;
+
         var hasSupportAccess = await db.TenantSupportAccessSessions
             .IgnoreQueryFilters()
             .AnyAsync(s => (s.PlatformAdminUserAccountId == actorUserId.Value
@@ -213,6 +235,9 @@ public sealed class UserImpersonationService(
         {
             return Fail("End the active support access session before starting impersonation.");
         }
+
+        // Expire stale unswept rows for the actor so partial unique indexes never wedge a user out.
+        await ExpireStaleImpersonationsAsync(actorAccountKey, targetUserId, now, context.RequestAborted);
 
         var hasActiveImpersonation = await db.UserImpersonationSessions
             .IgnoreQueryFilters()
@@ -274,6 +299,49 @@ public sealed class UserImpersonationService(
             return Fail("You cannot impersonate your own account.");
         }
 
+        // Prevent impersonating another platform administrator (across any tenant user linked to their account).
+        var targetUserIds = await db.Users
+            .IgnoreQueryFilters()
+            .AsNoTracking()
+            .Where(u => u.Id == target.Id || u.UserAccountId == targetAccount.Id)
+            .Select(u => u.Id)
+            .ToListAsync(context.RequestAborted);
+        var platformAdminOpts = context.RequestServices?.GetService<IOptions<Security.Admin.PlatformAdminAuthOptions>>()?.Value
+            ?? new Security.Admin.PlatformAdminAuthOptions();
+        var defaultTenantContext = context.RequestServices?.GetService<IDefaultTenantContext>();
+        var platformTenantId = defaultTenantContext is not null
+            ? await defaultTenantContext.GetDefaultTenantIdAsync().ConfigureAwait(false)
+            : null;
+        var targetIsPlatformAdmin = await db.UserRealmRoleAssignments
+            .IgnoreQueryFilters()
+            .AsNoTracking()
+            .Join(db.Roles.IgnoreQueryFilters(), a => a.RoleId, r => r.Id, (a, r) => new { a, r })
+            .Join(db.Realms.IgnoreQueryFilters(), ar => ar.r.RealmId, rl => rl.Id, (ar, rl) => new { ar.a, ar.r, rl })
+            .AnyAsync(x => targetUserIds.Contains(x.a.UserId)
+                           && x.a.IsActive
+                           && x.a.RealmId == x.rl.Id
+                           && x.r.IsActive
+                           && x.r.Name == platformAdminOpts.PlatformAdminRoleName
+                           && x.rl.Name == platformAdminOpts.RealmName
+                           && (!platformTenantId.HasValue || (x.r.TenantId == platformTenantId.Value && x.rl.TenantId == platformTenantId.Value)),
+                context.RequestAborted);
+        if (targetIsPlatformAdmin)
+        {
+            return Fail("You cannot impersonate another platform administrator.");
+        }
+
+        var hasTargetActiveImpersonation = await db.UserImpersonationSessions
+            .IgnoreQueryFilters()
+            .AsNoTracking()
+            .AnyAsync(s => s.Status == UserImpersonationStatus.Active
+                           && s.ExpiresAt > now
+                           && (s.TargetUserId == target.Id || s.TargetUserAccountId == targetAccount.Id),
+                context.RequestAborted);
+        if (hasTargetActiveImpersonation)
+        {
+            return Fail("The selected user already has an active impersonation session.");
+        }
+
         var tenant = await db.Tenants
             .IgnoreQueryFilters()
             .AsNoTracking()
@@ -283,20 +351,6 @@ public sealed class UserImpersonationService(
             return Fail("The selected user's tenant is not active.");
         }
 
-        var resolvedMinutes = Math.Clamp(expiryMinutes ?? DefaultExpiryMinutes, 1, 60);
-        var expiresAt = now.AddMinutes(resolvedMinutes);
-
-        var actorAcr = actor.FindFirst(OidcConstants.Claims.Acr)?.Value;
-        var actorAmr = actor.Claims
-            .Where(c => c.Type == OidcConstants.Claims.Amr)
-            .Select(c => c.Value)
-            .Where(v => !string.IsNullOrWhiteSpace(v))
-            .Distinct(StringComparer.Ordinal)
-            .ToArray();
-        var actorIdp = actor.FindFirst(OidcConstants.Claims.Idp)?.Value;
-        var ipHash = audit.HashValue(context.Connection.RemoteIpAddress?.ToString());
-        var userAgent = context.Request.Headers.UserAgent.ToString();
-
         OpSession targetSession;
         try
         {
@@ -305,11 +359,9 @@ public sealed class UserImpersonationService(
                 tenant.Id,
                 target.Id,
                 targetAccount.Id,
-                acr: string.IsNullOrWhiteSpace(actorAcr) ? ImpersonationAcr : actorAcr,
-                amrJson: actorAmr.Length > 0
-                    ? string.Join(' ', actorAmr.Append("impersonation"))
-                    : "impersonation",
-                upstreamIdp: "impersonation",
+                acr: ImpersonationAcr,
+                amrJson: TargetSessionOverlayResolver.ImpersonationAmr,
+                upstreamIdp: TargetSessionOverlayResolver.ImpersonationIdp,
                 ipHash: ipHash,
                 userAgent: string.IsNullOrWhiteSpace(userAgent) ? null : userAgent,
                 authTime: now,
@@ -324,7 +376,7 @@ public sealed class UserImpersonationService(
         var session = new UserImpersonationSession
         {
             Id = GuidHelper.NewId(),
-            ActorUserAccountId = actorAccountId ?? actorUserId.Value,
+            ActorUserAccountId = actorAccountKey,
             ActorUserId = actorUserId.Value,
             ActorUsername = actorUsername,
             TenantId = tenant.Id,
@@ -352,11 +404,35 @@ public sealed class UserImpersonationService(
         try
         {
             await store.CreateAsync(session, context.RequestAborted);
+            if (tx is not null)
+            {
+                await tx.CommitAsync(context.RequestAborted).ConfigureAwait(false);
+            }
+        }
+        catch (DbUpdateException ex)
+        {
+            logger.LogWarning(ex, "Impersonation start conflicted with an existing active session");
+            if (tx is not null)
+            {
+                await tx.RollbackAsync(context.RequestAborted).ConfigureAwait(false);
+            }
+            else
+            {
+                await store.RevokeTargetSessionAsync(targetSession.Id, "Impersonation start failed", context.RequestAborted);
+            }
+            return Fail("An active impersonation session already exists for this administrator or user.");
         }
         catch (Exception ex)
         {
             logger.LogError(ex, "Could not persist the impersonation session");
-            await store.RevokeTargetSessionAsync(targetSession.Id, "Impersonation start failed", context.RequestAborted);
+            if (tx is not null)
+            {
+                await tx.RollbackAsync(context.RequestAborted).ConfigureAwait(false);
+            }
+            else
+            {
+                await store.RevokeTargetSessionAsync(targetSession.Id, "Impersonation start failed", context.RequestAborted);
+            }
             return Fail("Could not start impersonation.");
         }
 
@@ -647,8 +723,9 @@ public sealed class UserImpersonationService(
             new(ClaimTypes.Name, target.Username),
             new(UserClaimTypes.UserAccountId, account.Id.ToString()),
             new(OidcConstants.Claims.AuthTime, session.CreatedAt.ToUnixTimeSeconds().ToString()),
-            new(OidcConstants.Claims.Acr, session.ActorAcr ?? ImpersonationAcr),
-            new(OidcConstants.Claims.Idp, "impersonation"),
+            new(OidcConstants.Claims.Acr, ImpersonationAcr),
+            new(OidcConstants.Claims.Amr, TargetSessionOverlayResolver.ImpersonationAmr),
+            new(OidcConstants.Claims.Idp, TargetSessionOverlayResolver.ImpersonationIdp),
             new(OidcConstants.Claims.Sid, session.TargetOpSessionId.ToString("N")),
             new(OidcConstants.Claims.TenantId, session.TenantId.ToString()),
             new(SessionClaim, session.Id.ToString()),
@@ -675,15 +752,6 @@ public sealed class UserImpersonationService(
             claims.Add(new("mrwho:sec_stamp", account.SecurityStamp));
         }
 
-        var amr = (session.ActorAmrJson ?? string.Empty)
-            .Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Append("impersonation")
-            .Distinct(StringComparer.Ordinal);
-        foreach (var value in amr)
-        {
-            claims.Add(new(OidcConstants.Claims.Amr, value));
-        }
-
         var identity = new ClaimsIdentity(claims, authenticationType: "impersonation");
         var principal = new ClaimsPrincipal(identity);
 
@@ -693,7 +761,6 @@ public sealed class UserImpersonationService(
             try
             {
                 session.LastSeenAt = DateTimeOffset.UtcNow;
-                session.ConcurrencyToken = GuidHelper.NewId();
                 await store.UpdateAsync(session, ct);
             }
             catch (Exception ex)
@@ -740,6 +807,35 @@ public sealed class UserImpersonationService(
         {
             logger.LogDebug(ex, "Could not end the invalid impersonation session {SessionId}", session.Id);
         }
+    }
+
+    private async Task ExpireStaleImpersonationsAsync(
+        Guid actorAccountId,
+        Guid targetUserId,
+        DateTimeOffset now,
+        CancellationToken ct)
+    {
+        using var scope = TenantFilterScope.BeginCrossTenantScope();
+        var stale = await db.UserImpersonationSessions
+            .IgnoreQueryFilters()
+            .Where(s => s.Status == UserImpersonationStatus.Active
+                        && s.ExpiresAt <= now
+                        && (s.ActorUserAccountId == actorAccountId || s.TargetUserId == targetUserId))
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+        if (stale.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var item in stale)
+        {
+            item.Status = UserImpersonationStatus.Expired;
+            item.EndedAt = now;
+            item.ConcurrencyToken = GuidHelper.NewId();
+        }
+
+        await db.SaveChangesAsync(ct).ConfigureAwait(false);
     }
 
     private async Task<Guid?> ResolveActorAccountIdAsync(Guid actorUserId, CancellationToken ct)

@@ -8,7 +8,9 @@ using Microsoft.Extensions.Options;
 using MrWhoOidc.Auth.MultiTenancy;
 using MrWhoOidc.Auth.Persistence;
 using MrWhoOidc.Auth.Services;
+using MrWhoOidc.Auth.Utils;
 using MrWhoOidc.WebAuth.Handlers;
+using MrWhoOidc.WebAuth.Infrastructure.Logging;
 using MrWhoOidc.WebAuth.Services;
 using MrWhoOidc.Auth.Services.Authorization;
 using System.Security.Claims;
@@ -62,9 +64,10 @@ public class CibaModel(
             return Page();
         }
 
-        // Find the CIBA request entry
+        // Find the CIBA request entry by SHA-256 hash (OIDC-8)
+        var authReqIdHash = CryptoHelper.ComputeSha256Hex(AuthReqId);
         _cibaRequest = await db.CibaAuthenticationRequests
-            .FirstOrDefaultAsync(r => r.AuthReqId == AuthReqId && r.TenantId == tenantId);
+            .FirstOrDefaultAsync(r => r.AuthReqId == authReqIdHash && r.TenantId == tenantId);
 
         if (_cibaRequest == null)
         {
@@ -146,9 +149,10 @@ public class CibaModel(
             return Page();
         }
 
-        // Find the CIBA request entry
+        // Find the CIBA request entry by SHA-256 hash (OIDC-8)
+        var authReqIdHash = CryptoHelper.ComputeSha256Hex(AuthReqId);
         _cibaRequest = await db.CibaAuthenticationRequests
-            .FirstOrDefaultAsync(r => r.AuthReqId == AuthReqId && r.TenantId == tenantId);
+            .FirstOrDefaultAsync(r => r.AuthReqId == authReqIdHash && r.TenantId == tenantId);
 
         if (_cibaRequest == null)
         {
@@ -182,7 +186,7 @@ public class CibaModel(
         // auth_req_id could approve it and the client would receive tokens for that user instead.
         if (!IsRequestedUser(_cibaRequest))
         {
-            logger.LogWarning("[CIBA] Rejected approval by non-target user for authReqId={AuthReqId}", _cibaRequest.AuthReqId);
+            logger.LogWarning("[CIBA] Rejected approval by non-target user for authReqIdHash={AuthReqIdHash}", LogTokenization.HashId(_cibaRequest.AuthReqId));
             ErrorMessage = "This authentication request is for a different user.";
             ShowAuthReqIdInput = true;
             return Page();
@@ -231,6 +235,32 @@ public class CibaModel(
 
         if (string.Equals(action, "approve", StringComparison.OrdinalIgnoreCase))
         {
+            if (RecentAuthentication.IsOverlayActive(HttpContext))
+            {
+                ErrorMessage = "CIBA requests cannot be approved during an impersonation or assistance session.";
+                ShowAuthReqIdInput = true;
+                ShowConfirmation = false;
+                return Page();
+            }
+
+            var impersonationService = HttpContext.RequestServices?.GetService<IUserImpersonationService>();
+            if (impersonationService is not null && await impersonationService.GetInfoAsync(HttpContext) is not null)
+            {
+                ErrorMessage = "End impersonation before approving a CIBA request.";
+                ShowAuthReqIdInput = true;
+                ShowConfirmation = false;
+                return Page();
+            }
+
+            var assistanceService = HttpContext.RequestServices?.GetService<IUserAssistanceService>();
+            if (assistanceService is not null && await assistanceService.GetInfoAsync(HttpContext) is not null)
+            {
+                ErrorMessage = "End assistance before approving a CIBA request.";
+                ShowAuthReqIdInput = true;
+                ShowConfirmation = false;
+                return Page();
+            }
+
             // V5: the same user<->client assignment /authorize enforces.
             var (assigned, assignmentError) = await userAssignments.EnsureAssignedAsync(userId, _cibaRequest.ClientId, User.FindFirst("idp")?.Value, HttpContext.RequestAborted);
             if (!assigned)
@@ -257,8 +287,8 @@ public class CibaModel(
 
             await db.SaveChangesAsync();
 
-            logger.LogInformation("[CIBA] User {UserId} authorized CIBA request for client {ClientId} authReqId={AuthReqId}",
-                userId, _cibaRequest.ClientId, _cibaRequest.AuthReqId);
+            logger.LogInformation("[CIBA] User {UserId} authorized CIBA request for client {ClientId} authReqIdHash={AuthReqIdHash}",
+                userId, _cibaRequest.ClientId, LogTokenization.HashId(_cibaRequest.AuthReqId));
 
             // Send ping notification if configured (for ping mode)
             if (!string.IsNullOrEmpty(_cibaRequest.ClientNotificationToken) && !_cibaRequest.PingNotificationSent)
@@ -271,7 +301,7 @@ public class CibaModel(
                 }
                 catch (Exception ex)
                 {
-                    logger.LogError(ex, "[CIBA] Failed to send ping notification for authReqId={AuthReqId}", _cibaRequest.AuthReqId);
+                    logger.LogError(ex, "[CIBA] Failed to send ping notification for authReqIdHash={AuthReqIdHash}", LogTokenization.HashId(_cibaRequest.AuthReqId));
                 }
             }
 
@@ -285,8 +315,8 @@ public class CibaModel(
             _cibaRequest.Status = CibaRequestStatus.Denied;
             await db.SaveChangesAsync();
 
-            logger.LogInformation("[CIBA] User {UserId} denied CIBA request for client {ClientId} authReqId={AuthReqId}",
-                userId, _cibaRequest.ClientId, _cibaRequest.AuthReqId);
+            logger.LogInformation("[CIBA] User {UserId} denied CIBA request for client {ClientId} authReqIdHash={AuthReqIdHash}",
+                userId, _cibaRequest.ClientId, LogTokenization.HashId(_cibaRequest.AuthReqId));
 
             ShowAuthReqIdInput = false;
             ShowConfirmation = false;

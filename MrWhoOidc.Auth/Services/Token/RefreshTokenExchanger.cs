@@ -168,42 +168,24 @@ public sealed class RefreshTokenExchanger(
         }
         var realmName = clientContext?.RealmName;
 
-        // Assistance refresh tokens carry the target OP session id. Re-resolve the durable row so the refreshed
-        // token keeps the actor/mode metadata and the effective role set, and so an ended session fails closed.
-        UserAssistanceSession? assistance = null;
-        HashSet<Guid>? assistanceEffectiveRoleIds = null;
-        if (tokenEntity.SessionId is { } assistanceTargetSessionId)
+        // Impersonation and assistance refresh tokens carry the target OP session id. Re-resolve the durable row
+        // so the refreshed token keeps actor/mode metadata and effective roles, and ended/expired sessions fail closed.
+        var overlayResult = await TargetSessionOverlayResolver.ResolveAsync(
+            db,
+            tokenEntity.SessionId,
+            settings,
+            assistanceRoleResolver,
+            ct).ConfigureAwait(false);
+        if (!overlayResult.Allowed)
         {
-            var assistanceRecord = await db.UserAssistanceSessions
-                .IgnoreQueryFilters()
-                .AsNoTracking()
-                .Where(s => s.TargetOpSessionId == assistanceTargetSessionId)
-                .OrderByDescending(s => s.CreatedAt)
-                .FirstOrDefaultAsync(ct)
-                .ConfigureAwait(false);
-
-            if (assistanceRecord is not null)
-            {
-                if (assistanceRecord.Status != UserAssistanceStatus.Active
-                    || assistanceRecord.SessionExpiresAt is null
-                    || assistanceRecord.SessionExpiresAt <= DateTimeOffset.UtcNow)
-                {
-                    return (false, new { error = "invalid_grant" }, "invalid_grant", 400);
-                }
-
-                var assistanceSettings = AssistanceSettingsResolver.Resolve(settings?.Assistance);
-                if (assistanceRecord.Mode == UserAssistanceMode.ReadOnly
-                    && assistanceSettings.ReadOnlyTokenPolicy == AssistanceReadOnlyTokenPolicy.Deny)
-                {
-                    return (false, new { error = "invalid_grant" }, "invalid_grant", 400);
-                }
-
-                assistance = assistanceRecord;
-                assistanceEffectiveRoleIds = assistanceRoleResolver is not null
-                    ? await assistanceRoleResolver.GetEffectiveRoleIdsAsync(assistanceRecord, ct).ConfigureAwait(false)
-                    : UserAssistanceRoleResolver.ParseRoleIds(assistanceRecord.EffectiveRoleIdsJson);
-            }
+            return (false,
+                new { error = "invalid_grant", error_description = overlayResult.ErrorDescription ?? "Session is no longer active." },
+                "invalid_grant",
+                400);
         }
+
+        var overlay = overlayResult.Overlay;
+        var assistanceEffectiveRoleIds = overlay.AssistanceEffectiveRoleIds;
 
         string[] roleNames = Array.Empty<string>();
         if (client is not null && scopes.Contains("roles"))
@@ -242,7 +224,7 @@ public sealed class RefreshTokenExchanger(
         {
             var jti = Guid.NewGuid().ToString("N");
             var raw = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
-            accessTokenRow = BuildAccessTokenRow(tokenEntity.UserId, request.ClientId, audience, scopes, jti, raw, accessTokenLifetime, request.DpopJkt, mtlsX5tS256, tokenEntity.TenantId, request.IpAddress, request.UserAgent);
+            accessTokenRow = BuildAccessTokenRow(tokenEntity.UserId, request.ClientId, audience, scopes, jti, raw, accessTokenLifetime, request.DpopJkt, mtlsX5tS256, tokenEntity.TenantId, request.IpAddress, request.UserAgent, tokenEntity.SessionId, overlay.ActJson);
             accessToken = raw;
         }
         else
@@ -257,6 +239,9 @@ public sealed class RefreshTokenExchanger(
                 TenantsClaimJson: tenantsClaimJson,
                 RealmName: realmName,
                 RoleNames: roleNames,
+                UpstreamIdp: overlay.Idp,
+                UpstreamAcr: overlay.Acr,
+                CombinedAmr: overlay.IsActive ? overlay.Amr : null,
                 TenantId: tenantIdForEntitlements,
                 Subject: subject,
                 MtlsX5tS256: mtlsX5tS256
@@ -275,29 +260,11 @@ public sealed class RefreshTokenExchanger(
                 claimsList.Add(new System.Security.Claims.Claim("license", licenseJson));
             }
 
-            if (assistance is not null)
-            {
-                var actJson = JsonSerializer.Serialize(new
-                {
-                    sub = assistance.HelperUserAccountId.ToString()
-                });
-                claimsList.Add(new System.Security.Claims.Claim(
-                    "act", actJson, System.IdentityModel.Tokens.Jwt.JsonClaimValueTypes.Json));
-                claimsList.Add(new System.Security.Claims.Claim(
-                    UserAssistanceConstants.AssistanceId, assistance.Id.ToString()));
-                claimsList.Add(new System.Security.Claims.Claim(
-                    UserAssistanceConstants.AssistanceMode,
-                    assistance.Mode == UserAssistanceMode.ReadOnly
-                        ? UserAssistanceClaimTypes.ReadOnlyMode
-                        : UserAssistanceClaimTypes.ReadWriteMode));
-                claimsList.Add(new System.Security.Claims.Claim(
-                    UserAssistanceClaimTypes.EffectiveRoleIds,
-                    UserAssistanceRoleResolver.SerializeRoleIds(
-                        (IEnumerable<Guid>?)assistanceEffectiveRoleIds ?? Array.Empty<Guid>())));
-            }
+            TargetSessionOverlayResolver.ApplyOverlayAssurance(claimsList, overlay);
+            TargetSessionOverlayResolver.ApplyAccessTokenClaims(claimsList, overlay);
 
             accessToken = await jwt.CreateJwtAsync(request.Issuer, audience, claimsList, DateTimeOffset.UtcNow.Add(accessTokenLifetime), tokenType: SecurityConstants.JwtTokenTypes.AtJwt, ct: ct).ConfigureAwait(false);
-            accessTokenRow = BuildAccessTokenRow(tokenEntity.UserId, request.ClientId, audience, scopes, accessTokenJti, accessToken, accessTokenLifetime, request.DpopJkt, mtlsX5tS256, tokenEntity.TenantId, request.IpAddress, request.UserAgent);
+            accessTokenRow = BuildAccessTokenRow(tokenEntity.UserId, request.ClientId, audience, scopes, accessTokenJti, accessToken, accessTokenLifetime, request.DpopJkt, mtlsX5tS256, tokenEntity.TenantId, request.IpAddress, request.UserAgent, tokenEntity.SessionId, overlay.ActJson);
         }
 
         // Claim the presented refresh token, record the new access token and insert the child refresh token in ONE
@@ -491,7 +458,7 @@ public sealed class RefreshTokenExchanger(
         return true;
     }
 
-    private static Persistence.Token BuildAccessTokenRow(Guid userId, string clientId, string audience, string[] scopes, string? jti, string rawToken, TimeSpan lifetime, string? cnfJkt, string? cnfX5tS256, Guid tenantId, string? ipAddress, string? userAgent)
+    private static Persistence.Token BuildAccessTokenRow(Guid userId, string clientId, string audience, string[] scopes, string? jti, string rawToken, TimeSpan lifetime, string? cnfJkt, string? cnfX5tS256, Guid tenantId, string? ipAddress, string? userAgent, Guid? sessionId, string? actJson)
     {
         return new Persistence.Token
         {
@@ -505,6 +472,8 @@ public sealed class RefreshTokenExchanger(
             Jti = jti,
             CnfJkt = cnfJkt,
             CnfX5tS256 = cnfX5tS256,
+            SessionId = sessionId,
+            ActJson = actJson,
             ExpiresAt = DateTimeOffset.UtcNow.Add(lifetime),
             IpAddress = ipAddress,
             UserAgent = userAgent

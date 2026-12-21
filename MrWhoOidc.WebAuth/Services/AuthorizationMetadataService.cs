@@ -1,6 +1,7 @@
 using Microsoft.AspNetCore.Http;
 using MrWhoOidc.Auth.Protocols;
 using MrWhoOidc.Auth.Services;
+using MrWhoOidc.Auth.Services.Token;
 using MrWhoOidc.Auth.Persistence;
 using Microsoft.EntityFrameworkCore;
 using System;
@@ -29,11 +30,12 @@ public sealed class AuthorizationMetadataService(AuthDbContext db, IOpSessionSer
         }
 
         // Stash upstream identity context (idp/acr/amr) for propagation into tokens
+        var isOverlay = TargetSessionOverlayResolver.HasOverlayClaims(http.User);
         var idp = http.User.FindFirst(OidcConstants.Claims.Idp)?.Value;
         var acr = http.User.FindFirst(OidcConstants.Claims.Acr)?.Value;
         var amrValues = http.User.Claims.Where(c => c.Type == OidcConstants.Claims.Amr).Select(c => c.Value).Where(v => !string.IsNullOrWhiteSpace(v)).Distinct(StringComparer.Ordinal).ToArray();
 
-        if (string.IsNullOrWhiteSpace(acr) && amrValues.Length > 0)
+        if (!isOverlay && string.IsNullOrWhiteSpace(acr) && amrValues.Length > 0)
         {
             // Best-effort mapping for local sign-ins.
             // If an upstream IdP provided an explicit acr claim, we keep it.
@@ -42,10 +44,12 @@ public sealed class AuthorizationMetadataService(AuthDbContext db, IOpSessionSer
             else if (amrValues.Contains("pwd", StringComparer.Ordinal)) acr = OidcConstants.AcrValues.Password;
         }
 
-        // Also capture mapped claims with ext_map_* prefix
-        var mapped = http.User.Claims
-            .Where(c => c.Type.StartsWith("ext_map_", StringComparison.Ordinal))
-            .ToDictionary(c => c.Type.Substring("ext_map_".Length), c => c.Value, StringComparer.Ordinal);
+        // Also capture mapped claims with ext_map_* prefix (never propagate during impersonation/assistance overlays)
+        var mapped = isOverlay
+            ? new Dictionary<string, string>(StringComparer.Ordinal)
+            : http.User.Claims
+                .Where(c => c.Type.StartsWith("ext_map_", StringComparison.Ordinal))
+                .ToDictionary(c => c.Type.Substring("ext_map_".Length), c => c.Value, StringComparer.Ordinal);
 
         // Front-channel logout: the `sid` is the id of the OP session (F1). It is written into the sign-in
         // cookie and travels into the ID token and into the logout token. A cookie that carries no session

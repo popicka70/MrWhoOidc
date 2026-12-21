@@ -3,6 +3,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using MrWhoOidc.Auth.Persistence;
 using MrWhoOidc.Auth.Services;
+using MrWhoOidc.Auth.Services.Token;
 
 namespace MrWhoOidc.WebAuth.Handlers.Introspection;
 
@@ -15,7 +16,8 @@ public sealed class RefreshTokenIntrospector(
     ResponseShaper responseShaper,
     IOptions<AuthOptions> authOptions,
     ILogger<RefreshTokenIntrospector> logger,
-    MrWhoOidc.Auth.Services.SubjectIdentifiers.IPairwiseSubjectService pairwiseSubjects)
+    MrWhoOidc.Auth.Services.SubjectIdentifiers.IPairwiseSubjectService pairwiseSubjects,
+    IOpSessionService? opSessions = null)
 {
     public async Task<(Dictionary<string, object?>? Response, IResult? ErrorResult)> IntrospectAsync(
         IntrospectionContext context)
@@ -62,6 +64,48 @@ public sealed class RefreshTokenIntrospector(
                 null
             );
             return (new Dictionary<string, object?> { ["active"] = false }, null);
+        }
+
+        if (entity.SessionId is { } sessionId)
+        {
+            if (opSessions is not null)
+            {
+                var sessionStatus = await opSessions.CheckAsync(sessionId, context.HttpContext.RequestAborted).ConfigureAwait(false);
+                if (sessionStatus != OpSessionStatus.Valid)
+                {
+                    var keptByLogoutPolicy = sessionStatus == OpSessionStatus.Revoked
+                        && await opSessions.AllowsRefreshAfterLogoutAsync(sessionId, entity.ClientId, context.HttpContext.RequestAborted).ConfigureAwait(false);
+                    if (!keptByLogoutPolicy)
+                    {
+                        IntrospectionAuditor.LogAudit(
+                            logger,
+                            context.Request.ClientId,
+                            context.HttpContext.Connection.RemoteIpAddress?.ToString(),
+                            "inactive_session",
+                            null
+                        );
+                        return (new Dictionary<string, object?> { ["active"] = false }, null);
+                    }
+                }
+            }
+
+            var overlayResult = await TargetSessionOverlayResolver.ResolveAsync(
+                db,
+                sessionId,
+                settings: null,
+                assistanceRoleResolver: null,
+                ct: context.HttpContext.RequestAborted).ConfigureAwait(false);
+            if (!overlayResult.Allowed)
+            {
+                IntrospectionAuditor.LogAudit(
+                    logger,
+                    context.Request.ClientId,
+                    context.HttpContext.Connection.RemoteIpAddress?.ToString(),
+                    "inactive_overlay_session",
+                    null
+                );
+                return (new Dictionary<string, object?> { ["active"] = false }, null);
+            }
         }
 
         var scopes = JsonSerializer.Deserialize<string[]>(entity.ScopesJson) ?? Array.Empty<string>();

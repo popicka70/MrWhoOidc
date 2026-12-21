@@ -47,6 +47,11 @@ public sealed class WebAuthnHandler(
                 return Results.Unauthorized();
             }
 
+            if (RecentAuthentication.IsOverlayActive(context))
+            {
+                return RecentAuthentication.OverlayMutationDenied("Passkeys cannot be registered during an impersonation or assistance session.");
+            }
+
             // A new passkey is a lasting way back into the account, so a stolen or long-idle session must not be
             // able to add one: require a recent sign-in.
             if (!RecentAuthentication.IsRecent(context))
@@ -89,6 +94,11 @@ public sealed class WebAuthnHandler(
             if (userId == null)
             {
                 return Results.Unauthorized();
+            }
+
+            if (RecentAuthentication.IsOverlayActive(context))
+            {
+                return RecentAuthentication.OverlayMutationDenied("Passkeys cannot be registered during an impersonation or assistance session.");
             }
 
             // A new passkey is a lasting way back into the account, so a stolen or long-idle session must not be
@@ -189,6 +199,14 @@ public sealed class WebAuthnHandler(
             && await impersonationService.GetInfoAsync(context) is not null)
         {
             return Results.BadRequest("End impersonation before signing in with a passkey.");
+        }
+
+        var assistanceService = context.RequestServices.GetService<IUserAssistanceService>();
+        if (assistanceService is not null
+            && context.User.Identity?.IsAuthenticated == true
+            && await assistanceService.GetInfoAsync(context) is not null)
+        {
+            return Results.BadRequest("End assistance before signing in with a passkey.");
         }
 
         try
@@ -444,6 +462,16 @@ public sealed class WebAuthnHandler(
                 return Results.Unauthorized();
             }
 
+            if (RecentAuthentication.IsOverlayActive(context))
+            {
+                return RecentAuthentication.OverlayMutationDenied("Passkeys cannot be renamed during an impersonation or assistance session.");
+            }
+
+            if (!RecentAuthentication.IsRecent(context))
+            {
+                return RecentAuthentication.ReauthenticationRequired(TenantPath("/login"));
+            }
+
             if (!TryGetCredentialIdFromRoute(context, out var credentialId))
             {
                 return Results.BadRequest("Invalid credential id");
@@ -489,6 +517,16 @@ public sealed class WebAuthnHandler(
             if (userId == null)
             {
                 return Results.Unauthorized();
+            }
+
+            if (RecentAuthentication.IsOverlayActive(context))
+            {
+                return RecentAuthentication.OverlayMutationDenied("Passkeys cannot be removed during an impersonation or assistance session.");
+            }
+
+            if (!RecentAuthentication.IsRecent(context))
+            {
+                return RecentAuthentication.ReauthenticationRequired(TenantPath("/login"));
             }
 
             if (!TryGetCredentialIdFromRoute(context, out var credentialId))

@@ -38,10 +38,22 @@ public class CreateTenantModel(
 
     public async Task<IActionResult> OnPostAsync()
     {
+        if (RecentAuthentication.IsOverlayActive(HttpContext))
+        {
+            return Forbid();
+        }
+
         if (await userImpersonationService.GetInfoAsync(HttpContext) is not null)
         {
             TempData["Error"] = "End impersonation before creating or switching to another tenant.";
             return RedirectToPage("/PlatformAdmin/UserImpersonation/Index");
+        }
+
+        var assistanceService = HttpContext.RequestServices?.GetService<IUserAssistanceService>();
+        if (assistanceService is not null && await assistanceService.GetInfoAsync(HttpContext) is not null)
+        {
+            TempData["Error"] = "End assistance before creating or switching to another tenant.";
+            return RedirectToPage("/Account/Assistance/Index");
         }
 
         if (!ModelState.IsValid)

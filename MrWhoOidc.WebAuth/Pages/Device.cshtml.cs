@@ -203,6 +203,32 @@ public class DeviceModel(
 
         if (string.Equals(action, "approve", StringComparison.OrdinalIgnoreCase))
         {
+            if (RecentAuthentication.IsOverlayActive(HttpContext))
+            {
+                ErrorMessage = "Device authorizations cannot be approved during an impersonation or assistance session.";
+                ShowUserCodeInput = true;
+                ShowConfirmation = false;
+                return Page();
+            }
+
+            var impersonationService = HttpContext.RequestServices?.GetService<IUserImpersonationService>();
+            if (impersonationService is not null && await impersonationService.GetInfoAsync(HttpContext) is not null)
+            {
+                ErrorMessage = "End impersonation before approving a device.";
+                ShowUserCodeInput = true;
+                ShowConfirmation = false;
+                return Page();
+            }
+
+            var assistanceService = HttpContext.RequestServices?.GetService<IUserAssistanceService>();
+            if (assistanceService is not null && await assistanceService.GetInfoAsync(HttpContext) is not null)
+            {
+                ErrorMessage = "End assistance before approving a device.";
+                ShowUserCodeInput = true;
+                ShowConfirmation = false;
+                return Page();
+            }
+
             var client = await db.Clients
                 .AsNoTracking()
                 .FirstOrDefaultAsync(c => c.ClientId == _deviceCodeEntry.ClientId && c.TenantId == tenantId);

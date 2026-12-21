@@ -1,7 +1,10 @@
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using MrWhoOidc.Auth.Persistence;
+using MrWhoOidc.Auth.Security;
+using MrWhoOidc.Auth.Services.Assistance;
 using MrWhoOidc.Auth.Services.SubjectIdentifiers;
+using MrWhoOidc.Auth.Services.Token;
 
 namespace MrWhoOidc.WebAuth.Handlers.Introspection;
 
@@ -87,9 +90,51 @@ public sealed class OpaqueTokenIntrospector(
             }
         }
 
+        ResolvedSessionOverlay overlay = ResolvedSessionOverlay.None;
+        if (entity.SessionId is { } sessionId)
+        {
+            var overlayResult = await TargetSessionOverlayResolver.ResolveAsync(
+                db,
+                sessionId,
+                settings: null,
+                assistanceRoleResolver: null,
+                ct: context.HttpContext.RequestAborted).ConfigureAwait(false);
+            if (!overlayResult.Allowed)
+            {
+                IntrospectionAuditor.LogAudit(
+                    logger,
+                    context.Request.ClientId,
+                    context.HttpContext.Connection.RemoteIpAddress?.ToString(),
+                    "inactive_overlay_session",
+                    entity.Audience
+                );
+                return (new Dictionary<string, object?> { ["active"] = false }, null);
+            }
+
+            overlay = overlayResult.Overlay;
+        }
+
         var subject = await ResolveSubjectAsync(db, pairwiseSubjects, entity, context.HttpContext.RequestAborted).ConfigureAwait(false);
-        var response = BuildOpaqueResponse(entity, subject, context.Issuer);
+        var response = BuildOpaqueResponse(entity, subject, context.Issuer, overlay);
+        var unshaped = response;
         response = responseShaper.ShapeResponse(response, context.Client);
+        if (overlay.IsActive)
+        {
+            foreach (var key in new[]
+                     {
+                         "act",
+                         TargetSessionOverlayResolver.ImpersonationIdClaim,
+                         UserAssistanceConstants.AssistanceId,
+                         UserAssistanceConstants.AssistanceMode,
+                         UserAssistanceClaimTypes.EffectiveRoleIds
+                     })
+            {
+                if (unshaped.TryGetValue(key, out var value))
+                {
+                    response[key] = value;
+                }
+            }
+        }
 
         IntrospectionAuditor.LogAudit(
             logger,
@@ -121,7 +166,11 @@ public sealed class OpaqueTokenIntrospector(
             : await pairwiseSubjects.GetSubjectAsync(client, entity.UserId, ct).ConfigureAwait(false);
     }
 
-    private static Dictionary<string, object?> BuildOpaqueResponse(Token entity, string subject, string issuer)
+    private static Dictionary<string, object?> BuildOpaqueResponse(
+        Token entity,
+        string subject,
+        string issuer,
+        ResolvedSessionOverlay overlay)
     {
         var scopes = JsonSerializer.Deserialize<string[]>(entity.ScopesJson) ?? Array.Empty<string>();
 
@@ -156,18 +205,33 @@ public sealed class OpaqueTokenIntrospector(
             response["cnf"] = cnf;
         }
 
-        // Include act claim if stored
-        if (!string.IsNullOrEmpty(entity.ActJson))
+        // Include act claim if stored (or resolved from active overlay session)
+        var rawAct = !string.IsNullOrEmpty(entity.ActJson) ? entity.ActJson : overlay.ActJson;
+        if (!string.IsNullOrEmpty(rawAct))
         {
             try
             {
-                using var actDoc = JsonDocument.Parse(entity.ActJson);
+                using var actDoc = JsonDocument.Parse(rawAct);
                 response["act"] = actDoc.RootElement.Clone();
             }
             catch
             {
                 // Ignore parse errors
             }
+        }
+
+        if (overlay.Impersonation is not null)
+        {
+            response[TargetSessionOverlayResolver.ImpersonationIdClaim] = overlay.Impersonation.Id.ToString();
+        }
+        else if (overlay.Assistance is not null)
+        {
+            response[UserAssistanceConstants.AssistanceId] = overlay.Assistance.Id.ToString();
+            response[UserAssistanceConstants.AssistanceMode] = overlay.Assistance.Mode == UserAssistanceMode.ReadOnly
+                ? UserAssistanceClaimTypes.ReadOnlyMode
+                : UserAssistanceClaimTypes.ReadWriteMode;
+            response[UserAssistanceClaimTypes.EffectiveRoleIds] = UserAssistanceRoleResolver.SerializeRoleIds(
+                (IEnumerable<Guid>?)overlay.AssistanceEffectiveRoleIds ?? Array.Empty<Guid>());
         }
 
         return response;

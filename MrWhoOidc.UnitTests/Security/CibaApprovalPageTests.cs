@@ -27,9 +27,9 @@ public sealed class CibaApprovalPageTests
         var alice = h.SeedUser("alice");
         var mallory = h.SeedUser("mallory");
         h.SeedClient("bank-app");
-        var request = h.SeedCibaRequest("bank-app", targetUser: alice, clientNotificationToken: "ping-token");
+        var request = h.SeedCibaRequest("bank-app", targetUser: alice, out var rawAuthReqId, clientNotificationToken: "ping-token");
         // Mallory is assigned and MFA-satisfied: only the C11 binding stands between her and tokens for Alice.
-        var page = h.CreateCibaModel(ApprovalPageHarness.SessionFor(mallory), request.AuthReqId);
+        var page = h.CreateCibaModel(ApprovalPageHarness.SessionFor(mallory), rawAuthReqId);
 
         var result = await page.OnPostAsync("approve");
 
@@ -48,8 +48,8 @@ public sealed class CibaApprovalPageTests
         var alice = h.SeedUser("alice");
         var mallory = h.SeedUser("mallory");
         h.SeedClient("bank-app");
-        var request = h.SeedCibaRequest("bank-app", targetUser: alice);
-        var page = h.CreateCibaModel(ApprovalPageHarness.SessionFor(mallory), request.AuthReqId);
+        var request = h.SeedCibaRequest("bank-app", targetUser: alice, out var rawAuthReqId);
+        var page = h.CreateCibaModel(ApprovalPageHarness.SessionFor(mallory), rawAuthReqId);
 
         await page.OnPostAsync("deny");
 
@@ -62,9 +62,9 @@ public sealed class CibaApprovalPageTests
         using var h = new ApprovalPageHarness();
         var alice = h.SeedUser("alice");
         h.SeedClient("bank-app");
-        var request = h.SeedCibaRequest("bank-app", targetUser: alice);
+        var request = h.SeedCibaRequest("bank-app", targetUser: alice, out var rawAuthReqId);
         h.SetAssigned(false);
-        var page = h.CreateCibaModel(ApprovalPageHarness.SessionFor(alice), request.AuthReqId);
+        var page = h.CreateCibaModel(ApprovalPageHarness.SessionFor(alice), rawAuthReqId);
 
         var result = await page.OnPostAsync("approve");
 
@@ -82,8 +82,8 @@ public sealed class CibaApprovalPageTests
         using var h = new ApprovalPageHarness();
         var alice = h.SeedUser("alice");
         h.SeedClient("bank-app");
-        var request = h.SeedCibaRequest("bank-app", targetUser: alice, clientNotificationToken: "ping-token");
-        var page = h.CreateCibaModel(ApprovalPageHarness.SessionFor(alice), request.AuthReqId);
+        var request = h.SeedCibaRequest("bank-app", targetUser: alice, out var rawAuthReqId, clientNotificationToken: "ping-token");
+        var page = h.CreateCibaModel(ApprovalPageHarness.SessionFor(alice), rawAuthReqId);
 
         var result = await page.OnPostAsync("approve");
 
@@ -104,8 +104,8 @@ public sealed class CibaApprovalPageTests
         // H8: TOTP enrolled on the global account; the per-tenant legacy flag stays false.
         var alice = h.SeedUser("alice", accountTotp: true, tenantUserTotp: false);
         h.SeedClient("bank-app");
-        var request = h.SeedCibaRequest("bank-app", targetUser: alice);
-        var page = h.CreateCibaModel(ApprovalPageHarness.SessionFor(alice, mfa: false), request.AuthReqId);
+        var request = h.SeedCibaRequest("bank-app", targetUser: alice, out var rawAuthReqId);
+        var page = h.CreateCibaModel(ApprovalPageHarness.SessionFor(alice, mfa: false), rawAuthReqId);
 
         var result = await page.OnPostAsync("approve");
 

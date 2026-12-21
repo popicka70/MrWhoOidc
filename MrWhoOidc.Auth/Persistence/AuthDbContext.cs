@@ -1438,7 +1438,11 @@ public class AuthDbContext : DbContext, IDataProtectionKeyContext
             b.HasIndex(x => x.TenantId);
             b.HasIndex(x => new { x.PlatformAdminUserAccountId, x.Status, x.ExpiresAt });
             b.HasIndex(x => new { x.TenantId, x.Status, x.ExpiresAt });
-        b.HasIndex(x => new { x.Status, x.ExpiresAt });
+            b.HasIndex(x => new { x.Status, x.ExpiresAt });
+            b.HasIndex(x => x.PlatformAdminUserAccountId)
+                .IsUnique()
+                .HasFilter("\"Status\" = 0")
+                .HasDatabaseName("UX_TenantSupportAccessSessions_Active_PlatformAdmin");
         });
 
         // New: real user impersonation sessions
@@ -1481,6 +1485,14 @@ public class AuthDbContext : DbContext, IDataProtectionKeyContext
             b.HasIndex(x => new { x.TenantId, x.Status, x.ExpiresAt });
             b.HasIndex(x => new { x.Status, x.ExpiresAt });
             b.HasIndex(x => x.TargetOpSessionId).IsUnique();
+            b.HasIndex(x => x.ActorUserAccountId)
+                .IsUnique()
+                .HasFilter("\"Status\" = 0")
+                .HasDatabaseName("UX_UserImpersonationSessions_Active_Actor");
+            b.HasIndex(x => x.TargetUserId)
+                .IsUnique()
+                .HasFilter("\"Status\" = 0")
+                .HasDatabaseName("UX_UserImpersonationSessions_Active_Target");
         });
 
         // New: consent-based user assistance requests/sessions
@@ -1527,7 +1539,18 @@ public class AuthDbContext : DbContext, IDataProtectionKeyContext
             b.HasIndex(x => new { x.HelperUserAccountId, x.Status });
             b.HasIndex(x => new { x.RequesterUserId, x.Status });
             b.HasIndex(x => x.InvitationTokenHash);
-            b.HasIndex(x => x.TargetOpSessionId);
+            b.HasIndex(x => x.TargetOpSessionId)
+                .IsUnique()
+                .HasFilter("\"TargetOpSessionId\" IS NOT NULL")
+                .HasDatabaseName("UX_UserAssistanceSessions_TargetOpSessionId");
+            b.HasIndex(x => x.RequesterUserId)
+                .IsUnique()
+                .HasFilter("\"Status\" IN (0, 1)")
+                .HasDatabaseName("UX_UserAssistanceSessions_Open_Requester");
+            b.HasIndex(x => x.HelperUserAccountId)
+                .IsUnique()
+                .HasFilter("\"Status\" = 1")
+                .HasDatabaseName("UX_UserAssistanceSessions_Active_Helper");
         });
 
         // New: Delegated access grants
@@ -1653,6 +1676,7 @@ public class AuthDbContext : DbContext, IDataProtectionKeyContext
     private void ApplyTenantQueryFilters(ModelBuilder modelBuilder)
     {
         ApplyRequiredTenantFilter<TenantIcon>(modelBuilder);
+        ApplyRequiredTenantFilter<TenantAuditLog>(modelBuilder);
         ApplyRequiredTenantFilter<UserTenantMembership>(modelBuilder);
         ApplyRequiredTenantFilter<TenantInvitation>(modelBuilder);
         ApplyRequiredTenantFilter<TenantDomainClaim>(modelBuilder);

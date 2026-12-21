@@ -1,7 +1,9 @@
 using System.Security.Claims;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.EntityFrameworkCore;
+using MrWhoOidc.Auth.MultiTenancy;
 using MrWhoOidc.Auth.Persistence;
+using MrWhoOidc.Auth.Security;
 using MrWhoOidc.Auth.Services;
 using MrWhoOidc.Auth.Services.SupportAccess;
 using MrWhoOidc.WebAuth.Observability;
@@ -85,10 +87,43 @@ public class TenantSupportAccessService(
             return false;
         }
 
+        // Validate reason
+        if (string.IsNullOrWhiteSpace(reason))
+        {
+            logger.LogWarning("Cannot start support access: reason is required");
+            return false;
+        }
+
+        // Verify tenant exists and is active
+        var tenant = await db.Tenants
+            .Where(t => t.Id == tenantId && t.Status == TenantStatus.Active)
+            .FirstOrDefaultAsync();
+
+        if (tenant == null)
+        {
+            logger.LogWarning("Cannot start support access: tenant {TenantId} not found or inactive", tenantId);
+            return false;
+        }
+
+        var platformAdminAccountId = Guid.TryParse(
+            user.FindFirst(UserClaimTypes.UserAccountId)?.Value, out var parsedAccountId)
+            ? parsedAccountId
+            : (Guid?)null;
+
         var now = DateTimeOffset.UtcNow;
+        var isRelational = db.Database.IsRelational();
+        await using var tx = isRelational
+            ? await db.Database.BeginTransactionAsync(context.RequestAborted).ConfigureAwait(false)
+            : null;
+
+        await ExpireStaleSupportAccessAsync(platformAdminUserId, platformAdminAccountId, now, context.RequestAborted)
+            .ConfigureAwait(false);
+
         var hasActiveSession = await db.TenantSupportAccessSessions
+            .IgnoreQueryFilters()
             .AsNoTracking()
-            .AnyAsync(session => session.PlatformAdminUserAccountId == platformAdminUserId
+            .AnyAsync(session => (session.PlatformAdminUserAccountId == platformAdminUserId
+                                  || (platformAdminAccountId.HasValue && session.PlatformAdminUserAccountId == platformAdminAccountId.Value))
                 && session.Status == SupportAccessStatus.Active
                 && session.ExpiresAt > now);
         if (hasActiveSession)
@@ -106,7 +141,10 @@ public class TenantSupportAccessService(
             .AnyAsync(session => session.Status == UserImpersonationStatus.Active
                 && session.ExpiresAt > now
                 && (session.ActorUserId == platformAdminUserId
-                    || session.ActorUserAccountId == platformAdminUserId));
+                    || session.ActorUserAccountId == platformAdminUserId
+                    || (platformAdminAccountId.HasValue
+                        && (session.ActorUserAccountId == platformAdminAccountId.Value
+                            || session.ActorUserId == platformAdminAccountId.Value))));
         if (hasActiveImpersonation)
         {
             logger.LogWarning(
@@ -124,30 +162,15 @@ public class TenantSupportAccessService(
                 && (session.HelperUserAccountId == platformAdminUserId
                     || session.HelperUserId == platformAdminUserId
                     || session.RequesterUserAccountId == platformAdminUserId
-                    || session.RequesterUserId == platformAdminUserId));
+                    || session.RequesterUserId == platformAdminUserId
+                    || (platformAdminAccountId.HasValue
+                        && (session.HelperUserAccountId == platformAdminAccountId.Value
+                            || session.RequesterUserAccountId == platformAdminAccountId.Value))));
         if (hasActiveAssistance)
         {
             logger.LogWarning(
                 "Cannot start support access: platform admin {UserId} has an active user assistance session",
                 platformAdminUserId);
-            return false;
-        }
-
-        // Verify tenant exists and is active
-        var tenant = await db.Tenants
-            .Where(t => t.Id == tenantId && t.Status == TenantStatus.Active)
-            .FirstOrDefaultAsync();
-
-        if (tenant == null)
-        {
-            logger.LogWarning("Cannot start support access: tenant {TenantId} not found or inactive", tenantId);
-            return false;
-        }
-
-        // Validate reason
-        if (string.IsNullOrWhiteSpace(reason))
-        {
-            logger.LogWarning("Cannot start support access: reason is required");
             return false;
         }
 
@@ -171,7 +194,25 @@ public class TenantSupportAccessService(
         };
 
         // Persist via store
-        await store.CreateAsync(session);
+        try
+        {
+            await store.CreateAsync(session);
+            if (tx is not null)
+            {
+                await tx.CommitAsync(context.RequestAborted).ConfigureAwait(false);
+            }
+        }
+        catch (DbUpdateException ex)
+        {
+            logger.LogWarning(ex,
+                "Cannot start support access: platform admin {UserId} conflicted with an existing active session",
+                platformAdminUserId);
+            if (tx is not null)
+            {
+                await tx.RollbackAsync(context.RequestAborted).ConfigureAwait(false);
+            }
+            return false;
+        }
 
         // Emit audit event
         var auditPayload = new
@@ -449,6 +490,36 @@ public class TenantSupportAccessService(
             TicketReference = session.TicketReference,
             Status = session.Status
         };
+    }
+
+    private async Task ExpireStaleSupportAccessAsync(
+        Guid platformAdminUserId,
+        Guid? platformAdminAccountId,
+        DateTimeOffset now,
+        CancellationToken ct)
+    {
+        using var scope = TenantFilterScope.BeginCrossTenantScope();
+        var stale = await db.TenantSupportAccessSessions
+            .IgnoreQueryFilters()
+            .Where(s => s.Status == SupportAccessStatus.Active
+                        && s.ExpiresAt <= now
+                        && (s.PlatformAdminUserAccountId == platformAdminUserId
+                            || (platformAdminAccountId.HasValue && s.PlatformAdminUserAccountId == platformAdminAccountId.Value)))
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+        if (stale.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var item in stale)
+        {
+            item.Status = SupportAccessStatus.Expired;
+            item.EndedAt = now;
+            item.ConcurrencyToken = GuidHelper.NewId();
+        }
+
+        await db.SaveChangesAsync(ct).ConfigureAwait(false);
     }
 }
 

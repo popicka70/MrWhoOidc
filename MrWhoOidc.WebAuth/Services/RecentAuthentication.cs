@@ -2,6 +2,8 @@ using System.Globalization;
 using System.Security.Claims;
 using Microsoft.Extensions.Options;
 using MrWhoOidc.Auth.Protocols;
+using MrWhoOidc.Auth.Services.Token;
+using MrWhoOidc.WebAuth.Middleware;
 
 namespace MrWhoOidc.WebAuth.Services;
 
@@ -27,8 +29,21 @@ public static class RecentAuthentication
     // Tolerated clock skew for an auth_time slightly in the future (another node's clock).
     private static readonly TimeSpan FutureSkew = TimeSpan.FromMinutes(1);
 
+    public static bool IsOverlayActive(ClaimsPrincipal? user)
+        => TargetSessionOverlayResolver.HasOverlayClaims(user);
+
+    public static bool IsOverlayActive(HttpContext http)
+        => http.Items.ContainsKey(UserImpersonationMiddleware.OverlayItemKey)
+           || http.Items.ContainsKey(UserAssistanceMiddleware.OverlayItemKey)
+           || IsOverlayActive(http.User);
+
     public static bool IsRecent(ClaimsPrincipal? user, TimeSpan maxAge, DateTimeOffset now)
     {
+        if (IsOverlayActive(user))
+        {
+            return false;
+        }
+
         var raw = user?.FindFirst(OidcConstants.Claims.AuthTime)?.Value;
         if (!long.TryParse(raw, NumberStyles.None, CultureInfo.InvariantCulture, out var seconds) || seconds <= 0)
         {
@@ -51,10 +66,24 @@ public static class RecentAuthentication
     /// <summary>Checks the current request's user against the configured maximum age.</summary>
     public static bool IsRecent(HttpContext http)
     {
+        if (IsOverlayActive(http))
+        {
+            return false;
+        }
+
         var maxAge = http.RequestServices?.GetService<IOptions<RecentAuthenticationOptions>>()?.Value.MaxAge
                      ?? new RecentAuthenticationOptions().MaxAge;
         return IsRecent(http.User, maxAge, DateTimeOffset.UtcNow);
     }
+
+    public static IResult OverlayMutationDenied(string message = "This action is not permitted during an impersonation or assistance session.")
+        => Results.Json(
+            new
+            {
+                error = "forbidden",
+                error_description = message
+            },
+            statusCode: StatusCodes.Status403Forbidden);
 
     /// <summary>
     /// 403 for JSON endpoints. The UI sends the user to <paramref name="loginUrl"/> (with a ReturnUrl back to the

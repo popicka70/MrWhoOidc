@@ -14,6 +14,7 @@ using MrWhoOidc.Auth.Protocols;
 using MrWhoOidc.Auth.Services;
 using MrWhoOidc.Auth.Services.Authorization;
 using MrWhoOidc.Auth.Settings;
+using MrWhoOidc.Auth.Utils;
 using MrWhoOidc.WebAuth.Handlers;
 using MrWhoOidc.WebAuth.Pages;
 
@@ -130,12 +131,13 @@ internal sealed class ApprovalPageHarness : IDisposable
     }
 
     /// <summary>A pending CIBA request issued for <paramref name="targetUser"/> (the hint stores the resolved user id).</summary>
-    public CibaAuthenticationRequest SeedCibaRequest(string clientId, User targetUser, string? clientNotificationToken = null)
+    public CibaAuthenticationRequest SeedCibaRequest(string clientId, User targetUser, out string rawAuthReqId, string? clientNotificationToken = null)
     {
+        rawAuthReqId = Guid.NewGuid().ToString("N");
         var request = new CibaAuthenticationRequest
         {
             TenantId = TenantId,
-            AuthReqId = Guid.NewGuid().ToString("N"),
+            AuthReqId = CryptoHelper.ComputeSha256Hex(rawAuthReqId),
             ClientId = clientId,
             UserIdentifierHint = targetUser.Id.ToString(),
             HintType = "login_hint",

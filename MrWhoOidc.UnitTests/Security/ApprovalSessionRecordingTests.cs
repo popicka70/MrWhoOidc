@@ -62,9 +62,9 @@ public sealed class ApprovalSessionRecordingTests
         using var h = new ApprovalPageHarness();
         var user = h.SeedUser("alice");
         h.SeedClient("bank-app");
-        var request = h.SeedCibaRequest("bank-app", user);
+        var request = h.SeedCibaRequest("bank-app", user, out var rawAuthReqId);
         var session = await h.CreateSessionAsync(user);
-        var page = h.CreateCibaModel(ApprovalPageHarness.SessionFor(user, sessionId: session.Id), request.AuthReqId);
+        var page = h.CreateCibaModel(ApprovalPageHarness.SessionFor(user, sessionId: session.Id), rawAuthReqId);
 
         var result = await page.OnPostAsync("approve");
 
@@ -85,8 +85,8 @@ public sealed class ApprovalSessionRecordingTests
         using var h = new ApprovalPageHarness();
         var user = h.SeedUser("alice");
         h.SeedClient("bank-app");
-        var request = h.SeedCibaRequest("bank-app", user);
-        var page = h.CreateCibaModel(ApprovalPageHarness.SessionFor(user), request.AuthReqId);
+        var request = h.SeedCibaRequest("bank-app", user, out var rawAuthReqId);
+        var page = h.CreateCibaModel(ApprovalPageHarness.SessionFor(user), rawAuthReqId);
 
         await page.OnPostAsync("approve");
 

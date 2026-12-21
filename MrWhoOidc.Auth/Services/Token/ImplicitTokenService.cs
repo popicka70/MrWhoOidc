@@ -4,6 +4,7 @@ using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.Tokens;
 using MrWhoOidc.Auth.Persistence;
 using MrWhoOidc.Auth.Protocols;
+using MrWhoOidc.Auth.Services.Assistance;
 using MrWhoOidc.Auth.Services.Authorization;
 using MrWhoOidc.Auth.Services.KeyManagement;
 using MrWhoOidc.Auth.Services.SubjectIdentifiers;
@@ -99,6 +100,23 @@ public sealed class ImplicitTokenService(
         }
 
         var subject = await pairwiseSubjectService.GetSubjectAsync(client, request.UserId, ct).ConfigureAwait(false);
+        var settings = await GetCurrentTenantSettingsSafeAsync(request.TenantId, ct).ConfigureAwait(false);
+        var parsedSessionId = Guid.TryParse(request.SessionId, out var sidGuid) ? sidGuid : (Guid?)null;
+        var overlayResult = await TargetSessionOverlayResolver.ResolveAsync(
+            db,
+            parsedSessionId,
+            settings,
+            new UserAssistanceRoleResolver(db),
+            ct).ConfigureAwait(false);
+        if (!overlayResult.Allowed)
+        {
+            return Err(OAuthConstants.ErrorCodes.InvalidGrant, overlayResult.ErrorDescription ?? "Session is no longer active.");
+        }
+
+        var overlay = overlayResult.Overlay;
+        var effectiveIdp = overlay.IsActive ? overlay.Idp : request.UpstreamIdp;
+        var effectiveAcr = overlay.IsActive ? overlay.Acr : request.UpstreamAcr;
+        var effectiveAmr = overlay.IsActive ? overlay.Amr : request.UpstreamAmr;
 
         // ---------------- Access token (id_token token only) ----------------
         string? accessToken = null;
@@ -119,7 +137,6 @@ public sealed class ImplicitTokenService(
                 }
             }
 
-            var settings = await GetCurrentTenantSettingsSafeAsync(request.TenantId, ct).ConfigureAwait(false);
             var accessTokenLifetime = lifetimeResolver.ResolveAccessTokenLifetime(client, settings);
             expiresIn = (int)accessTokenLifetime.TotalSeconds;
 
@@ -138,6 +155,8 @@ public sealed class ImplicitTokenService(
                     ScopesJson = JsonSerializer.Serialize(scopes),
                     Audience = audience,
                     Jti = jti,
+                    SessionId = parsedSessionId,
+                    ActJson = overlay.ActJson,
                     ExpiresAt = DateTimeOffset.UtcNow.Add(accessTokenLifetime),
                     IpAddress = request.IpAddress,
                     UserAgent = request.UserAgent
@@ -147,18 +166,21 @@ public sealed class ImplicitTokenService(
             }
             else
             {
-                var roleNames = await LoadRoleNamesAsync(client, request.UserId, scopes, ct).ConfigureAwait(false);
+                var roleNames = await LoadRoleNamesAsync(client, request.UserId, scopes, overlay.AssistanceEffectiveRoleIds, ct).ConfigureAwait(false);
                 var claimRequest = new AccessTokenClaimRequest(
                     UserId: request.UserId,
                     ClientId: client.ClientId,
                     Scopes: scopes,
                     Issuer: request.Issuer,
-                    UpstreamIdp: request.UpstreamIdp,
-                    UpstreamAcr: request.UpstreamAcr,
-                    CombinedAmr: request.UpstreamAmr,
+                    RoleNames: roleNames,
+                    UpstreamIdp: effectiveIdp,
+                    UpstreamAcr: effectiveAcr,
+                    CombinedAmr: effectiveAmr,
                     TenantId: request.TenantId,
                     Subject: subject);
                 var accessClaims = (await claimBuilder.BuildClaimsAsync(claimRequest, ct).ConfigureAwait(false)).ToList();
+                TargetSessionOverlayResolver.ApplyOverlayAssurance(accessClaims, overlay);
+                TargetSessionOverlayResolver.ApplyAccessTokenClaims(accessClaims, overlay);
                 var accessTokenJti = accessClaims.FirstOrDefault(c =>
                     string.Equals(c.Type, JwtRegisteredClaimNames.Jti, StringComparison.Ordinal))?.Value;
 
@@ -180,6 +202,8 @@ public sealed class ImplicitTokenService(
                     ScopesJson = JsonSerializer.Serialize(scopes),
                     Audience = audience,
                     Jti = accessTokenJti,
+                    SessionId = parsedSessionId,
+                    ActJson = overlay.ActJson,
                     ExpiresAt = DateTimeOffset.UtcNow.Add(accessTokenLifetime),
                     IpAddress = request.IpAddress,
                     UserAgent = request.UserAgent
@@ -253,18 +277,18 @@ public sealed class ImplicitTokenService(
                 idClaims.Add(new(OidcConstants.Claims.EmailVerified, user.EmailVerified ? "true" : "false", ClaimValueTypes.Boolean));
             if (rolesGranted)
             {
-                var roleNames = await LoadRoleNamesAsync(client, request.UserId, scopes, ct).ConfigureAwait(false);
+                var roleNames = await LoadRoleNamesAsync(client, request.UserId, scopes, overlay.AssistanceEffectiveRoleIds, ct).ConfigureAwait(false);
                 foreach (var r in roleNames) idClaims.Add(new(OidcConstants.Claims.Roles, r));
             }
         }
 
-        if (!string.IsNullOrWhiteSpace(request.UpstreamIdp) && idpRequested)
-            idClaims.Add(new(OidcConstants.Claims.Idp, request.UpstreamIdp));
-        if (!string.IsNullOrWhiteSpace(request.UpstreamAcr))
-            idClaims.Add(new(OidcConstants.Claims.Acr, request.UpstreamAcr));
-        if (authOptions.Value.EmitAmrInIdToken && request.UpstreamAmr is { Length: > 0 })
+        if (!string.IsNullOrWhiteSpace(effectiveIdp) && idpRequested)
+            idClaims.Add(new(OidcConstants.Claims.Idp, effectiveIdp));
+        if (!string.IsNullOrWhiteSpace(effectiveAcr))
+            idClaims.Add(new(OidcConstants.Claims.Acr, effectiveAcr));
+        if (authOptions.Value.EmitAmrInIdToken && effectiveAmr is { Length: > 0 })
         {
-            foreach (var amr in request.UpstreamAmr) idClaims.Add(new(OidcConstants.Claims.Amr, amr));
+            foreach (var amr in effectiveAmr) idClaims.Add(new(OidcConstants.Claims.Amr, amr));
         }
         if (!string.IsNullOrWhiteSpace(request.SessionId))
             idClaims.Add(new(OidcConstants.Claims.Sid, request.SessionId));
@@ -331,8 +355,13 @@ public sealed class ImplicitTokenService(
             }
         }
 
-        var settingsForIdToken = await GetCurrentTenantSettingsSafeAsync(request.TenantId, ct).ConfigureAwait(false);
-        var idTokenLifetime = lifetimeResolver.ResolveIdentityTokenLifetime(client, settingsForIdToken);
+        if (overlay.IsActive)
+        {
+            TargetSessionOverlayResolver.ApplyOverlayAssurance(idClaims, overlay);
+            TargetSessionOverlayResolver.ApplyIdTokenClaims(idClaims, overlay);
+        }
+
+        var idTokenLifetime = lifetimeResolver.ResolveIdentityTokenLifetime(client, settings);
 
         var idToken = await CreateIdTokenAsync(
             request.Issuer,
@@ -417,23 +446,31 @@ public sealed class ImplicitTokenService(
         }
     }
 
-    private async Task<string[]> LoadRoleNamesAsync(Persistence.Client client, Guid userId, string[] scopes, CancellationToken ct)
+    private async Task<string[]> LoadRoleNamesAsync(Persistence.Client client, Guid userId, string[] scopes, HashSet<Guid>? assistanceEffectiveRoleIds, CancellationToken ct)
     {
         if (!scopes.Contains("roles", StringComparer.Ordinal)) return Array.Empty<string>();
 
-        var realmRoles = db.UserRealmRoleAssignments.AsNoTracking()
+        var realmRolesQuery = db.UserRealmRoleAssignments.AsNoTracking()
             .Where(a => a.UserId == userId && a.RealmId == client.RealmId && a.IsActive)
             .Join(db.Roles.AsNoTracking(), a => a.RoleId, r => r.Id, (a, r) => new { a, r })
-            .Where(x => x.r.IsActive)
-            .Select(x => x.r.Name);
+            .Where(x => x.r.IsActive);
 
-        var clientRoles = db.UserClientRoleAssignments.AsNoTracking()
+        var clientRolesQuery = db.UserClientRoleAssignments.AsNoTracking()
             .Where(a => a.UserId == userId && a.ClientId == client.Id && a.IsActive)
             .Join(db.Roles.AsNoTracking(), a => a.RoleId, r => r.Id, (a, r) => new { a, r })
-            .Where(x => x.r.IsActive)
-            .Select(x => x.r.Name);
+            .Where(x => x.r.IsActive);
 
-        return await realmRoles.Union(clientRoles).Distinct().ToArrayAsync(ct).ConfigureAwait(false);
+        if (assistanceEffectiveRoleIds is not null)
+        {
+            realmRolesQuery = realmRolesQuery.Where(x => assistanceEffectiveRoleIds.Contains(x.r.Id));
+            clientRolesQuery = clientRolesQuery.Where(x => assistanceEffectiveRoleIds.Contains(x.r.Id));
+        }
+
+        return await realmRolesQuery.Select(x => x.r.Name)
+            .Union(clientRolesQuery.Select(x => x.r.Name))
+            .Distinct()
+            .ToArrayAsync(ct)
+            .ConfigureAwait(false);
     }
 
     private async Task<TenantSettings> GetCurrentTenantSettingsSafeAsync(Guid tenantId, CancellationToken ct)

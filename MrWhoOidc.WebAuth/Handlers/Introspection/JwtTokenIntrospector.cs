@@ -1,8 +1,12 @@
+using System.IdentityModel.Tokens.Jwt;
 using System.Security.Claims;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using MrWhoOidc.Auth.Persistence;
+using MrWhoOidc.Auth.Protocols;
+using MrWhoOidc.Auth.Security;
 using MrWhoOidc.Auth.Services;
+using MrWhoOidc.Auth.Services.Token;
 
 namespace MrWhoOidc.WebAuth.Handlers.Introspection;
 
@@ -20,6 +24,33 @@ public sealed class JwtTokenIntrospector(
     public async Task<(Dictionary<string, object?>? Response, IResult? ErrorResult)> IntrospectAsync(
         IntrospectionContext context)
     {
+        // Only accept access-token JWTs (typ=at+jwt or application/at+jwt); non-JWTs fall through to opaque lookup.
+        string? typ;
+        try
+        {
+            typ = new JwtSecurityTokenHandler().ReadJwtToken(context.Request.Token).Header.Typ;
+        }
+        catch (ArgumentException)
+        {
+            return (null, null); // Not a valid JWT, try opaque token
+        }
+
+        const string mediaPrefix = "application/";
+        var normalizedTyp = typ is not null && typ.StartsWith(mediaPrefix, StringComparison.OrdinalIgnoreCase)
+            ? typ[mediaPrefix.Length..]
+            : typ;
+        if (!string.Equals(normalizedTyp, SecurityConstants.JwtTokenTypes.AtJwt, StringComparison.OrdinalIgnoreCase))
+        {
+            IntrospectionAuditor.LogAudit(
+                logger,
+                context.Request.ClientId,
+                context.HttpContext.Connection.RemoteIpAddress?.ToString(),
+                "invalid_typ",
+                string.Empty
+            );
+            return (new Dictionary<string, object?> { ["active"] = false }, null);
+        }
+
         // Audience is enforced by AudiencePolicy.IsClientAllowedForAudience after token validation.
         var (isValid, principal, _) = await tokenValidator.ValidateAsync(context.Request.Token, context.Issuer, skipAudienceValidation: true).ConfigureAwait(false);
 
@@ -87,7 +118,25 @@ public sealed class JwtTokenIntrospector(
 
         var delegatedGrant = await LoadDelegatedGrantAsync(principal).ConfigureAwait(false);
         var response = BuildJwtResponse(principal, context.Issuer, delegatedGrant);
+        var unshaped = response;
         response = responseShaper.ShapeResponse(response, context.Client);
+        if (TargetSessionOverlayResolver.HasOverlayClaims(principal))
+        {
+            foreach (var key in new[]
+                     {
+                         "act",
+                         TargetSessionOverlayResolver.ImpersonationIdClaim,
+                         UserAssistanceConstants.AssistanceId,
+                         UserAssistanceConstants.AssistanceMode,
+                         UserAssistanceClaimTypes.EffectiveRoleIds
+                     })
+            {
+                if (unshaped.TryGetValue(key, out var value))
+                {
+                    response[key] = value;
+                }
+            }
+        }
 
         IntrospectionAuditor.LogAudit(
             logger,
@@ -295,6 +344,30 @@ public sealed class JwtTokenIntrospector(
         if (!string.IsNullOrWhiteSpace(delegationId))
         {
             response["delegation_id"] = delegationId;
+        }
+
+        var impersonationId = principal.FindFirst(TargetSessionOverlayResolver.ImpersonationIdClaim)?.Value;
+        if (!string.IsNullOrWhiteSpace(impersonationId))
+        {
+            response[TargetSessionOverlayResolver.ImpersonationIdClaim] = impersonationId;
+        }
+
+        var assistanceId = principal.FindFirst(UserAssistanceConstants.AssistanceId)?.Value;
+        if (!string.IsNullOrWhiteSpace(assistanceId))
+        {
+            response[UserAssistanceConstants.AssistanceId] = assistanceId;
+        }
+
+        var assistanceMode = principal.FindFirst(UserAssistanceConstants.AssistanceMode)?.Value;
+        if (!string.IsNullOrWhiteSpace(assistanceMode))
+        {
+            response[UserAssistanceConstants.AssistanceMode] = assistanceMode;
+        }
+
+        var effectiveRoleIds = principal.FindFirst(UserAssistanceClaimTypes.EffectiveRoleIds)?.Value;
+        if (!string.IsNullOrWhiteSpace(effectiveRoleIds))
+        {
+            response[UserAssistanceClaimTypes.EffectiveRoleIds] = effectiveRoleIds;
         }
 
         if (cnf is not null)

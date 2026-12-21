@@ -3,6 +3,7 @@ using Microsoft.EntityFrameworkCore;
 using MrWhoOidc.Auth.MultiTenancy;
 using MrWhoOidc.Auth.Persistence;
 using MrWhoOidc.Auth.Security;
+using MrWhoOidc.Auth.Services.Token;
 
 namespace MrWhoOidc.WebAuth.Security.Admin;
 
@@ -30,10 +31,12 @@ public sealed class PlatformAdminAuthorizationHandler : AuthorizationHandler<Pla
         AuthorizationHandlerContext context,
         PlatformAdminRequirement requirement)
     {
-        // Platform-admin surfaces are never overlaid by consent-based assistance, and an assistance token must
-        // never turn the requester's platform-realm roles into the helper's authority.
+        // Platform-admin surfaces are never overlaid by consent-based assistance or user impersonation, and
+        // overlay tokens must never turn the subject's platform-realm roles into the actor's authority.
         if (context.User?.FindFirst(UserAssistanceClaimTypes.SessionId) is not null
-            || context.User?.FindFirst(UserAssistanceConstants.AssistanceId) is not null)
+            || context.User?.FindFirst(UserAssistanceConstants.AssistanceId) is not null
+            || context.User?.FindFirst(TargetSessionOverlayResolver.ImpersonationSessionClaim) is not null
+            || context.User?.FindFirst(TargetSessionOverlayResolver.ImpersonationIdClaim) is not null)
         {
             return;
         }

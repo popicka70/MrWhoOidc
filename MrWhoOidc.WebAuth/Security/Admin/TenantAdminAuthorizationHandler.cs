@@ -7,6 +7,7 @@ using MrWhoOidc.Auth.Persistence;
 using MrWhoOidc.Auth.Security;
 using MrWhoOidc.Auth.Services.Assistance;
 using MrWhoOidc.Auth.Services.SupportAccess;
+using MrWhoOidc.Auth.Services.Token;
 using MrWhoOidc.WebAuth.Observability;
 using MrWhoOidc.WebAuth.Services;
 
@@ -68,6 +69,12 @@ public sealed class TenantAdminAuthorizationHandler : AuthorizationHandler<IAuth
         // policy. Only the tenant-admin requirements are its business: succeeding anything else let a tenant admin
         // satisfy "platform-admin", "admin" and any role requirement.
         if (requirement is not (TenantAdminRequirement or TenantAdminOperationRequirement))
+        {
+            return;
+        }
+
+        // Impersonation bearer tokens must never elevate tenant-admin APIs.
+        if (context.User?.FindFirst(TargetSessionOverlayResolver.ImpersonationIdClaim) is not null)
         {
             return;
         }

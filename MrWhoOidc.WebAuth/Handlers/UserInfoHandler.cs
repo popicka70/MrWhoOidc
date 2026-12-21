@@ -18,6 +18,9 @@ using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.Tokens;
 using System.Text;
 using MrWhoOidc.Auth.MultiTenancy;
+using MrWhoOidc.Auth.Security;
+using MrWhoOidc.Auth.Services.Assistance;
+using MrWhoOidc.Auth.Services.Token;
 using MrWhoOidc.Auth.Utils;
 
 namespace MrWhoOidc.WebAuth.Handlers;
@@ -435,11 +438,26 @@ public sealed class UserInfoHandler(
                         var client = db.Clients.AsNoTracking().FirstOrDefault(c => c.ClientId == clientId);
                         if (client is not null)
                         {
+                            var isAssistance = principal.FindFirst(UserAssistanceConstants.AssistanceId) is not null
+                                || principal.FindFirst(UserAssistanceClaimTypes.SessionId) is not null;
+                            HashSet<Guid>? assistanceEffectiveRoleIds = null;
+                            if (isAssistance)
+                            {
+                                var rawEffectiveRoles = principal.FindFirst(UserAssistanceClaimTypes.EffectiveRoleIds)?.Value;
+                                assistanceEffectiveRoleIds = UserAssistanceRoleResolver.ParseRoleIds(rawEffectiveRoles);
+                            }
+
                             var roleIds = db.UserClientRoleAssignments.AsNoTracking()
                                 .Where(a => a.UserId == userId && a.ClientId == client.Id && a.IsActive)
                                 .Select(a => a.RoleId);
-                            var roles = db.Roles.AsNoTracking()
-                                .Where(r => roleIds.Contains(r.Id))
+                            var rolesQuery = db.Roles.AsNoTracking()
+                                .Where(r => r.IsActive && roleIds.Contains(r.Id));
+                            if (assistanceEffectiveRoleIds is not null)
+                            {
+                                rolesQuery = rolesQuery.Where(r => assistanceEffectiveRoleIds.Contains(r.Id));
+                            }
+
+                            var roles = rolesQuery
                                 .Select(r => r.Name)
                                 .ToArray();
                             if (roles.Length > 0)
@@ -548,6 +566,40 @@ public sealed class UserInfoHandler(
                     logger.LogDebug("/userinfo claim {Claim} does not match the requested value; omitted", claimName);
                     payload.Remove(claimName);
                 }
+            }
+
+            // Security metadata: always propagate actor/overlay markers after claims-parameter filtering so a
+            // relying party cannot strip impersonation or assistance attribution.
+            var actClaim = principal.FindFirst("act")?.Value;
+            if (!string.IsNullOrEmpty(actClaim))
+            {
+                try
+                {
+                    using var actDoc = JsonDocument.Parse(actClaim);
+                    payload["act"] = actDoc.RootElement.Clone();
+                }
+                catch (JsonException)
+                {
+                    payload["act"] = actClaim;
+                }
+            }
+
+            var impersonationIdClaim = principal.FindFirst(TargetSessionOverlayResolver.ImpersonationIdClaim)?.Value;
+            if (!string.IsNullOrEmpty(impersonationIdClaim))
+            {
+                payload[TargetSessionOverlayResolver.ImpersonationIdClaim] = impersonationIdClaim;
+            }
+
+            var assistanceIdClaim = principal.FindFirst(UserAssistanceConstants.AssistanceId)?.Value;
+            if (!string.IsNullOrEmpty(assistanceIdClaim))
+            {
+                payload[UserAssistanceConstants.AssistanceId] = assistanceIdClaim;
+            }
+
+            var assistanceModeClaim = principal.FindFirst(UserAssistanceConstants.AssistanceMode)?.Value;
+            if (!string.IsNullOrEmpty(assistanceModeClaim))
+            {
+                payload[UserAssistanceConstants.AssistanceMode] = assistanceModeClaim;
             }
 
             // Optional: return signed/encrypted JWT UserInfo response when requested by client metadata.

@@ -30,10 +30,12 @@ public class IndexModel : PageModel
     private readonly ILogger<IndexModel> _logger;
     private readonly FederatedLogoutOptions _fedOpts;
     private readonly ITenantSupportAccessService? _supportAccessService;
+    private readonly IUserImpersonationService? _userImpersonationService;
+    private readonly IUserAssistanceService? _userAssistanceService;
 
-    public IndexModel(IUpstreamLogoutService upstream, AuthDbContext db, IKeyStore keyStore, IOidcMetrics metrics, IAuditSink audit, ILogger<IndexModel> logger, IOptions<FederatedLogoutOptions> fedOpts, ITenantSupportAccessService? supportAccessService = null)
+    public IndexModel(IUpstreamLogoutService upstream, AuthDbContext db, IKeyStore keyStore, IOidcMetrics metrics, IAuditSink audit, ILogger<IndexModel> logger, IOptions<FederatedLogoutOptions> fedOpts, ITenantSupportAccessService? supportAccessService = null, IUserImpersonationService? userImpersonationService = null, IUserAssistanceService? userAssistanceService = null)
     {
-        _upstream = upstream; _db = db; _keyStore = keyStore; _metrics = metrics; _audit = audit; _logger = logger; _fedOpts = fedOpts.Value; _supportAccessService = supportAccessService;
+        _upstream = upstream; _db = db; _keyStore = keyStore; _metrics = metrics; _audit = audit; _logger = logger; _fedOpts = fedOpts.Value; _supportAccessService = supportAccessService; _userImpersonationService = userImpersonationService; _userAssistanceService = userAssistanceService;
     }
 
     public void OnGet(string? provider, string? ret, string? style, string? client_id, string? post_logout_redirect_uri)
@@ -111,6 +113,7 @@ public class IndexModel : PageModel
                 return LocalRedirect(returnUrl);
             }
 
+            await StopElevatedSessionsAsync().ConfigureAwait(false);
             await SignOutLocallyAsync().ConfigureAwait(false);
             _metrics.LogoutFederated.Add(1);
             _metrics.LogoutDuration.Record(sw.ElapsedMilliseconds, new KeyValuePair<string, object?>("mode", "federated_redirect"));
@@ -127,6 +130,8 @@ public class IndexModel : PageModel
     private async Task SignOutLocallyAsync()
     {
         // F1: the prompt is a sign-out path too; it must end the OP session and apply the per-client logout policy.
+        await StopSupportAccessAsync().ConfigureAwait(false);
+        await StopElevatedSessionsAsync().ConfigureAwait(false);
         await MrWhoOidc.WebAuth.Handlers.Logout.LogoutSessionRevoker.RevokeAsync(
             HttpContext, User, "the user signed out", HttpContext.RequestAborted).ConfigureAwait(false);
         await HttpContext.SignOutAsync();
@@ -135,6 +140,19 @@ public class IndexModel : PageModel
     private Task StopSupportAccessAsync() => _supportAccessService is null
         ? Task.CompletedTask
         : _supportAccessService.StopSupportAccessAsync(HttpContext);
+
+    private async Task StopElevatedSessionsAsync()
+    {
+        if (_userImpersonationService is not null)
+        {
+            await _userImpersonationService.StopAsync(HttpContext).ConfigureAwait(false);
+        }
+
+        if (_userAssistanceService is not null)
+        {
+            await _userAssistanceService.StopAsync(HttpContext, HttpContext.RequestAborted).ConfigureAwait(false);
+        }
+    }
 
     private static string NormalizeProviderName(string raw)
     {

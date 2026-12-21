@@ -224,8 +224,13 @@ public class IndexModel(
         if (string.IsNullOrEmpty(value))
             return string.Empty;
 
+        // Neutralize spreadsheet formula prefixes before quoting.
+        var neutralized = value[0] is '=' or '+' or '-' or '@' or '\t' or '\r'
+            ? "'" + value
+            : value;
+
         // Escape quotes by doubling them
-        return value.Replace("\"", "\"\"");
+        return neutralized.Replace("\"", "\"\"");
     }
 }
 

@@ -10,7 +10,8 @@ namespace MrWhoOidc.WebAuth.Handlers.Logout;
 /// </summary>
 public sealed class LocalLogoutHandler(
     ITenantSupportAccessService? supportAccessService = null,
-    IUserImpersonationService? userImpersonationService = null)
+    IUserImpersonationService? userImpersonationService = null,
+    IUserAssistanceService? userAssistanceService = null)
 {
     /// <summary>
     /// Performs a local sign-out and redirects to the return URL.
@@ -18,11 +19,16 @@ public sealed class LocalLogoutHandler(
     /// </summary>
     public async Task<IResult> ExecuteAsync(HttpContext http, string? returnUrl)
     {
-        // End any active impersonation first: the target OP session and its refresh tokens must not survive
-        // the actor's sign-out.
+        // End any active impersonation or assistance session first: the target OP session and its tokens
+        // must not survive the actor's sign-out.
         if (userImpersonationService is not null)
         {
             await userImpersonationService.StopAsync(http).ConfigureAwait(false);
+        }
+
+        if (userAssistanceService is not null)
+        {
+            await userAssistanceService.StopAsync(http, http.RequestAborted).ConfigureAwait(false);
         }
 
         // End any active support access session

@@ -168,8 +168,13 @@ public class TokenExchangeService(
                 {
                     sourceAudience = unsigned.Audiences.FirstOrDefault();
                 }
-                // Single-hop: reject if act present
-                if (unsigned.Payload.TryGetValue("act", out _))
+                // Single-hop: reject if act or overlay markers are present (on JWT or persisted row).
+                if (unsigned.Payload.TryGetValue("act", out _)
+                    || unsigned.Payload.TryGetValue(TargetSessionOverlayResolver.ImpersonationIdClaim, out _)
+                    || unsigned.Payload.TryGetValue(UserAssistanceConstants.AssistanceId, out _)
+                    || !string.IsNullOrWhiteSpace(persistedSubject.ActJson)
+                    || (persistedSubject.SessionId is { } jwtSessionId
+                        && await TargetSessionOverlayResolver.IsOverlaySessionAsync(db, jwtSessionId, ct).ConfigureAwait(false)))
                 {
                     return (false, new { error = "invalid_grant", error_description = "single_hop_only" }, "invalid_grant", 400);
                 }
@@ -214,6 +219,14 @@ public class TokenExchangeService(
                 logger.LogDebug(ex, "Token exchange subject scopes parse failed");
                 subjectScopes = Array.Empty<string>();
             }
+            // Single-hop: reject opaque tokens carrying actor metadata or bound to an impersonation/assistance session.
+            if (!string.IsNullOrWhiteSpace(entity.ActJson)
+                || (entity.SessionId is { } opaqueSessionId
+                    && await TargetSessionOverlayResolver.IsOverlaySessionAsync(db, opaqueSessionId, ct).ConfigureAwait(false)))
+            {
+                return (false, new { error = "invalid_grant", error_description = "single_hop_only" }, "invalid_grant", 400);
+            }
+
             // Track delegation depth for opaque tokens
             subjectDelegationDepth = entity.DelegationDepth;
         }

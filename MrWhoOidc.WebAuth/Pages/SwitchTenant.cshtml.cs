@@ -21,6 +21,13 @@ public class SwitchTenantModel(
             return RedirectToPage("/PlatformAdmin/UserImpersonation/Index");
         }
 
+        var assistanceService = HttpContext.RequestServices?.GetService<IUserAssistanceService>();
+        if (assistanceService is not null && await assistanceService.GetInfoAsync(HttpContext) is not null)
+        {
+            TempData["Error"] = "End assistance before switching tenants.";
+            return RedirectToPage("/Account/Assistance/Index");
+        }
+
         logger.LogInformation("🔄 [TenantSwitch] START - Requested switch to tenant {TenantId}, ReturnUrl={ReturnUrl}", tenantId, returnUrl);
         logger.LogInformation("🔄 [TenantSwitch] Current user: {UserName}, SubHash={SubHash}",
             User.Identity?.Name,

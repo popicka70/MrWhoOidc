@@ -8,6 +8,7 @@ using Microsoft.Extensions.Logging;
 using MrWhoOidc.Auth.Persistence;
 using MrWhoOidc.Auth.Services;
 using MrWhoOidc.WebAuth.Infrastructure.Logging;
+using MrWhoOidc.WebAuth.Services;
 
 namespace MrWhoOidc.WebAuth.Pages.Password;
 
@@ -33,6 +34,11 @@ public class IndexModel(
 
     public async Task<IActionResult> OnPostAsync()
     {
+        if (RecentAuthentication.IsOverlayActive(HttpContext))
+        {
+            return Forbid();
+        }
+
         var account = await GetCurrentUserAccountAsync();
         if (account is null)
         {

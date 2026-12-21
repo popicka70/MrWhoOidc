@@ -127,6 +127,11 @@ public class CreateModel(
             string purpose,
             int expiryDays)
     {
+        if (RecentAuthentication.IsOverlayActive(HttpContext))
+        {
+            return Forbid();
+        }
+
         var userId = ResolveUserAccountId();
 
         // Get current tenant from user's memberships

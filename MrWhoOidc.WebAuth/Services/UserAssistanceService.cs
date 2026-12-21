@@ -9,6 +9,7 @@ using MrWhoOidc.Auth.Protocols;
 using MrWhoOidc.Auth.Security;
 using MrWhoOidc.Auth.Services;
 using MrWhoOidc.Auth.Services.Assistance;
+using MrWhoOidc.Auth.Services.Token;
 using MrWhoOidc.Auth.Settings;
 using MrWhoOidc.Auth.Utils;
 using MrWhoOidc.WebAuth.Observability;
@@ -176,6 +177,14 @@ public sealed class UserAssistanceService(
             settings.MaxDurationMinutes);
 
         // One active assistance context per person, and no duplicate pending request from the same requester.
+        var isRelational = db.Database.IsRelational();
+        await using var tx = isRelational
+            ? await db.Database.BeginTransactionAsync(ct).ConfigureAwait(false)
+            : null;
+
+        await ExpireStaleAssistanceAsync(requesterUser.Id, requesterAccountId, helperUser.Id, helperAccount.Id, now, ct)
+            .ConfigureAwait(false);
+
         var existingPending = await store.GetPendingForRequesterAsync(requesterUser.Id, ct).ConfigureAwait(false);
         if (existingPending is not null)
         {
@@ -237,10 +246,27 @@ public sealed class UserAssistanceService(
         try
         {
             await store.CreateAsync(session, ct).ConfigureAwait(false);
+            if (tx is not null)
+            {
+                await tx.CommitAsync(ct).ConfigureAwait(false);
+            }
+        }
+        catch (DbUpdateException ex)
+        {
+            logger.LogWarning(ex, "Assistance request conflicted with an existing open request or session");
+            if (tx is not null)
+            {
+                await tx.RollbackAsync(ct).ConfigureAwait(false);
+            }
+            return Fail("An open assistance request or active session already exists.");
         }
         catch (Exception ex)
         {
             logger.LogError(ex, "Could not persist the user assistance request");
+            if (tx is not null)
+            {
+                await tx.RollbackAsync(ct).ConfigureAwait(false);
+            }
             return Fail("Could not create the assistance request.");
         }
 
@@ -370,6 +396,14 @@ public sealed class UserAssistanceService(
         }
 
         var now = DateTimeOffset.UtcNow;
+        var isRelational = db.Database.IsRelational();
+        await using var tx = isRelational
+            ? await db.Database.BeginTransactionAsync(ct).ConfigureAwait(false)
+            : null;
+
+        await ExpireStaleAssistanceAsync(requesterUser.Id, requesterAccount.Id, helperUser.Id, helperAccountId, now, ct)
+            .ConfigureAwait(false);
+
         var conflict = await FindActiveAssistanceConflictAsync(helperUser.Id, helperAccountId, ct)
             .ConfigureAwait(false);
         if (conflict is not null)
@@ -408,11 +442,9 @@ public sealed class UserAssistanceService(
                 tenant.Id,
                 requesterUser.Id,
                 requesterAccount.Id,
-                acr: string.IsNullOrWhiteSpace(actorAcr) ? AssistanceAcr : actorAcr,
-                amrJson: actorAmr.Length > 0
-                    ? string.Join(' ', actorAmr.Append("assistance"))
-                    : "assistance",
-                upstreamIdp: "assistance",
+                acr: AssistanceAcr,
+                amrJson: TargetSessionOverlayResolver.AssistanceAmr,
+                upstreamIdp: TargetSessionOverlayResolver.AssistanceIdp,
                 ipHash: ipHash,
                 userAgent: string.IsNullOrWhiteSpace(userAgent) ? null : userAgent,
                 authTime: now,
@@ -439,18 +471,51 @@ public sealed class UserAssistanceService(
         try
         {
             await store.UpdateAsync(request, ct).ConfigureAwait(false);
+            if (tx is not null)
+            {
+                await tx.CommitAsync(ct).ConfigureAwait(false);
+            }
+        }
+        catch (DbUpdateException ex)
+        {
+            logger.LogWarning(ex, "Assistance acceptance {RequestId} conflicted with an active session", request.Id);
+            if (tx is not null)
+            {
+                await tx.RollbackAsync(ct).ConfigureAwait(false);
+            }
+            else
+            {
+                try
+                {
+                    await store.RevokeTargetSessionAsync(targetSession.Id, "Assistance acceptance failed", ct)
+                        .ConfigureAwait(false);
+                }
+                catch (Exception revokeEx)
+                {
+                    logger.LogDebug(revokeEx, "Could not revoke failed assistance target session");
+                }
+            }
+
+            return Fail("An active assistance session already exists for this helper or requester.");
         }
         catch (Exception ex)
         {
             logger.LogError(ex, "Could not activate assistance request {RequestId}", request.Id);
-            try
+            if (tx is not null)
             {
-                await store.RevokeTargetSessionAsync(targetSession.Id, "Assistance acceptance failed", ct)
-                    .ConfigureAwait(false);
+                await tx.RollbackAsync(ct).ConfigureAwait(false);
             }
-            catch (Exception revokeEx)
+            else
             {
-                logger.LogDebug(revokeEx, "Could not revoke failed assistance target session");
+                try
+                {
+                    await store.RevokeTargetSessionAsync(targetSession.Id, "Assistance acceptance failed", ct)
+                        .ConfigureAwait(false);
+                }
+                catch (Exception revokeEx)
+                {
+                    logger.LogDebug(revokeEx, "Could not revoke failed assistance target session");
+                }
             }
 
             return Fail("Could not accept the assistance request.");
@@ -787,6 +852,11 @@ public sealed class UserAssistanceService(
 
     public async Task<UserAssistanceActionResult> StopAsync(HttpContext context, CancellationToken ct = default)
     {
+        if (!context.Session.IsAvailable)
+        {
+            return UserAssistanceActionResult.Fail("There is no active assistance session.");
+        }
+
         var raw = context.Session.GetString(SessionKeyName);
         if (!Guid.TryParse(raw, out var sessionId))
         {
@@ -800,6 +870,11 @@ public sealed class UserAssistanceService(
 
     public async Task<UserAssistanceInfo?> GetInfoAsync(HttpContext context)
     {
+        if (!context.Session.IsAvailable)
+        {
+            return null;
+        }
+
         var raw = context.Session.GetString(SessionKeyName);
         if (!Guid.TryParse(raw, out var sessionId))
         {
@@ -1160,8 +1235,9 @@ public sealed class UserAssistanceService(
             new(ClaimTypes.Name, requester.Username),
             new(UserClaimTypes.UserAccountId, requesterAccount.Id.ToString()),
             new(OidcConstants.Claims.AuthTime, (session.AcceptedAt ?? session.CreatedAt).ToUnixTimeSeconds().ToString()),
-            new(OidcConstants.Claims.Acr, session.ActorAcr ?? AssistanceAcr),
-            new(OidcConstants.Claims.Idp, "assistance"),
+            new(OidcConstants.Claims.Acr, AssistanceAcr),
+            new(OidcConstants.Claims.Amr, TargetSessionOverlayResolver.AssistanceAmr),
+            new(OidcConstants.Claims.Idp, TargetSessionOverlayResolver.AssistanceIdp),
             new(OidcConstants.Claims.Sid, targetSessionId.Value.ToString("N")),
             new(OidcConstants.Claims.TenantId, session.TenantId.ToString()),
             new(UserAssistanceClaimTypes.SessionId, session.Id.ToString()),
@@ -1192,15 +1268,6 @@ public sealed class UserAssistanceService(
         if (!string.IsNullOrWhiteSpace(requesterAccount.SecurityStamp))
         {
             claims.Add(new("mrwho:sec_stamp", requesterAccount.SecurityStamp));
-        }
-
-        var amr = (session.ActorAmrJson ?? string.Empty)
-            .Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Append("assistance")
-            .Distinct(StringComparer.Ordinal);
-        foreach (var value in amr)
-        {
-            claims.Add(new(OidcConstants.Claims.Amr, value));
         }
 
         var principal = new ClaimsPrincipal(new ClaimsIdentity(claims, authenticationType: "assistance"));
@@ -1306,9 +1373,45 @@ public sealed class UserAssistanceService(
             .AsNoTracking()
             .AnyAsync(s => s.Status == SupportAccessStatus.Active
                            && s.ExpiresAt > now
-                           && s.PlatformAdminUserAccountId == userAccountId,
+                           && (s.PlatformAdminUserAccountId == userId
+                               || s.PlatformAdminUserAccountId == userAccountId),
                 ct)
             .ConfigureAwait(false);
+    }
+
+    private async Task ExpireStaleAssistanceAsync(
+        Guid requesterUserId,
+        Guid requesterAccountId,
+        Guid helperUserId,
+        Guid helperAccountId,
+        DateTimeOffset now,
+        CancellationToken ct)
+    {
+        using var scope = TenantFilterScope.BeginCrossTenantScope();
+        var stale = await db.UserAssistanceSessions
+            .IgnoreQueryFilters()
+            .Where(s => (s.RequesterUserId == requesterUserId
+                         || s.RequesterUserAccountId == requesterAccountId
+                         || s.HelperUserId == helperUserId
+                         || s.HelperUserAccountId == helperAccountId)
+                        && ((s.Status == UserAssistanceStatus.Pending && s.ExpiresAt <= now)
+                            || (s.Status == UserAssistanceStatus.Active && s.SessionExpiresAt != null && s.SessionExpiresAt <= now)))
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+        if (stale.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var item in stale)
+        {
+            item.Status = UserAssistanceStatus.Expired;
+            item.EndedAt = now;
+            item.InvitationTokenHash = null;
+            item.ConcurrencyToken = GuidHelper.NewId();
+        }
+
+        await db.SaveChangesAsync(ct).ConfigureAwait(false);
     }
 
     private async Task FailAsync(

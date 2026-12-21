@@ -141,9 +141,9 @@ public static class OpSessionCookieValidator
 
             // A stale row keeps the actor signed in, but only for the actor it was created for. A row that has
             // already been swept must not turn an arbitrary session key into a tenant-bound-check bypass.
-            if (row is not null
-                && row.ActorUserId != actorUserId
-                && row.ActorUserAccountId != actorAccountId)
+            if (row is null
+                || ((actorUserId == Guid.Empty || row.ActorUserId != actorUserId)
+                    && (actorAccountId == Guid.Empty || row.ActorUserAccountId != actorAccountId)))
             {
                 return false;
             }

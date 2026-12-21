@@ -21,7 +21,8 @@ public sealed class EndSessionHandler(
     OidcEndpointMetrics metrics,
     ILogger<EndSessionHandler> logger,
     ITenantSupportAccessService? supportAccessService = null,
-    IUserImpersonationService? userImpersonationService = null)
+    IUserImpersonationService? userImpersonationService = null,
+    IUserAssistanceService? userAssistanceService = null)
 {
     private const string EndSessionPath = "/connect/endsession";
 
@@ -147,10 +148,15 @@ public sealed class EndSessionHandler(
     /// </summary>
     public async Task<IResult> ExecuteAsync(HttpContext http, LogoutRequest request, string issuer)
     {
-        // End any active impersonation (revokes the target OP session and refresh tokens) before sign-out.
+        // End any active impersonation or assistance session (revokes the target OP session and tokens) before sign-out.
         if (userImpersonationService is not null)
         {
             await userImpersonationService.StopAsync(http).ConfigureAwait(false);
+        }
+
+        if (userAssistanceService is not null)
+        {
+            await userAssistanceService.StopAsync(http, http.RequestAborted).ConfigureAwait(false);
         }
 
         // End any active support access session before sign-out
@@ -265,7 +271,7 @@ public sealed class EndSessionHandler(
 
         // id_token_hint used only to infer client_id for redirect-URI validation; audience not relevant at this step.
         var validation = await tokenValidator.ValidateAsync(idTokenHint, issuer, skipAudienceValidation: true).ConfigureAwait(false);
-        if (!validation.ok)
+        if (!validation.ok || validation.principal is null || !IdTokenHintPolicy.IsIdTokenHint(idTokenHint, validation.principal))
         {
             logger.LogInformation("id_token_hint validation failed while inferring client_id for logout redirect.");
             return null;
